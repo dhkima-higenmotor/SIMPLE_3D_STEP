@@ -433,7 +433,7 @@ class Simple3DStepApp(tk.Tk):
         )
         self._tb_view_res.pack(side=tk.LEFT)
 
-        # Right side: [Parameters] toggle button directly to the left of [Settings]
+        # Right side: [Reset Parameters] [Parameters] [Settings]
         ttk.Button(
             self._toolbar_row2, text="Settings", style="Toolbar.TButton", command=self._on_open_settings
         ).pack(side=tk.RIGHT)
@@ -446,6 +446,14 @@ class Simple3DStepApp(tk.Tk):
             command=self._toggle_params_panel,
         )
         self._tb_params.pack(side=tk.RIGHT, padx=(0, 6))
+
+        self._tb_reset_params = ttk.Button(
+            self._toolbar_row2,
+            text="Reset Parameters",
+            style="Toolbar.TButton",
+            command=self._on_reset_parameters,
+        )
+        self._tb_reset_params.pack(side=tk.RIGHT, padx=(0, 6))
 
         tk.Frame(header_card, height=1, background=COLORS["border"]).pack(fill=tk.X)
 
@@ -519,6 +527,27 @@ class Simple3DStepApp(tk.Tk):
         elif not show and ctrl_id in panes:
             self._main_pane.forget(self._control_panel)
 
+    def _on_reset_parameters(self) -> None:
+        """Reset Single/Batch parameters to recommended defaults and sync config.json."""
+        if self._busy:
+            return
+        defaults = self._control_panel.reset_to_defaults()
+        self._persist_config_preserving_shared()
+        batch_panel = getattr(self, "_batch_panel", None)
+        if batch_panel is not None and not batch_panel.running:
+            batch_panel.reload_config()
+        self._log_panel.append_log(
+            "Reset parameters to recommended defaults "
+            f"(views={defaults.num_views}, grid={defaults.grid_resolution}, "
+            f"min_vis={defaults.min_visible_ratio_pct:g}%, "
+            f"bridge_gap={defaults.core_bridge_gap_mm:g}mm, "
+            f"inset={defaults.core_inset_mm:g}mm, "
+            f"island_gap={defaults.max_island_gap_mm:g}mm, "
+            f"holes={'on' if defaults.remove_small_holes else 'off'}, "
+            f"unify={'on' if defaults.unify_same_domain else 'off'}, "
+            f"schema={defaults.step_schema})."
+        )
+
     def _set_result_badge(self, text: str, is_ok: bool = True) -> None:
         self._result_badge_var.set(text)
         if not text:
@@ -546,6 +575,7 @@ class Simple3DStepApp(tk.Tk):
         self._tb_view_orig.configure(state=tk.NORMAL if (has_asm and not busy) else tk.DISABLED)
         self._tb_view_kept.configure(state=tk.NORMAL if (has_asm and not busy) else tk.DISABLED)
         self._tb_view_res.configure(state=tk.NORMAL if (has_res and not busy) else tk.DISABLED)
+        self._tb_reset_params.configure(state=tk.DISABLED if busy else tk.NORMAL)
 
         self._control_panel.set_controls_state(has_asm, has_res, busy)
         self._log_panel.set_busy(busy)

@@ -331,19 +331,24 @@ e_i = \frac{1}{n_s K}\sum_{s=1}^{n_s}\sum_{j=1}^{K}
 
 ### 3.6 분류 규칙
 
-가시성 점수는 두 패스를 합칩니다.
+가시성 점수는 두 패스를 합치며, 외관 개구부를 통해 직접 강하게 노출된 대형 캐리어 부품(커넥터 탑재 PCB 등)은 보조 구조 규칙으로 함께 보존합니다.
 
 ```math
 v_i = \max\!\left(\rho_i,\ e_i\right),
 \qquad
+E_{\text{direct}}(i) = \Bigl(H_i \ge 500 \ \wedge\ A_i\,\rho_i \ge 12.0\text{ mm}^2 \ \wedge\ \rho_i \ge 0.2\,\tau\Bigr),
+```
+
+```math
 \text{status}(i)=
 \begin{cases}
-\text{External (keep)} & v_i \ge \tau \ \text{and}\ V_i \ge V_{\min},\\[2pt]
+\text{External (keep)} & \bigl(v_i \ge \tau \ \vee\ E_{\text{direct}}(i)\bigr) \ \text{and}\ V_i \ge V_{\min},\\[2pt]
 \text{Internal (drop)} & \text{otherwise}.
 \end{cases}
 ```
 
 - $\tau$ = `min_visible_ratio_pct / 100` (기본 $0.005$ = 0.5 %).
+- $E_{\text{direct}}(i)$ 는 하우징 개구부를 향해 직접 많은 1차 광선을 받는 대형 PCB(노출 가장자리 면적이 넓지만 내부 영역 때문에 $\rho_i$ 가 희석된 부품)를 보존하는 반면, 틈새 너머 소량만 비치는 내부 기어·베어링은 그대로 제거합니다.
 - $V_{\min}$ (`min_part_volume_mm3`)은 선택적 부피 하한이며 기본 비활성화입니다.
 - 사용자 오버라이드 $u_i$ (부품 테이블에서 Keep/Drop 토글)는 항상 우선합니다.
   분류는 `auto_status` 만 갱신하고 `user_overridden` 이 설정된 경우 `keep` 은
@@ -398,7 +403,8 @@ V' \ge 0.98\,V,
 ### 4.3 해석적 내부 코어
 
 "재료를 더하는" 유일한 단계입니다. 패딩된 복셀 격자에서 계산하지만 결과는 **해석적**
-프리미티브(원통, 평면 프리즘)로 변환되며 복셀 면은 결코 출력되지 않습니다.
+프리미티브(원통, 동축 중공 원통 튜브, 내부 구멍 보존 평면 프리즘)로 변환되며 복셀 면은
+결코 출력되지 않습니다.
 
 **격자.** 최대 범위 $L_{\max}=D$ 와 해상도 $R$ (`core_grid_resolution`, 기본 120,
 $[64,180]$ 으로 클램프)에 대해
@@ -411,125 +417,80 @@ h = \frac{L_{\max}}{R},\qquad
 
 여기서 $g$ 는 `core_bridge_gap_mm` 입니다.
 
-**점유(occupancy).** 유지 부품의 삼각 메쉬는 캐시된 `TessellatedAssembly` 에서 곧바로
-추출합니다(`build_subset_trimesh`, 단독 호출 시에는 병렬 버킷 메싱 폴백). 메인
-스레드에서 Embree BVH 와 `trimesh` 면 캐시를 사전 초기화한 뒤, X, Y, Z 축 방향의
-Embree 스윕 3회를 4,096개 광선 타일로 나누어 `ThreadPoolExecutor` 로 병렬 실행하고
-표면 교차점을 포함하는 모든 복셀을 표시합니다(`multiple_hits=True`).
+**정밀 3D 솔리드 복셀화.** 병합 메쉬의 표면만 두껍게 표시하면 외벽 금속과 내부 공동이
+혼동되어 좁은 나사구멍이나 베어링 간극이 인위적으로 막힐 수 있습니다. 대신 유지되는 각
+폐합 부품을 자체 경계 상자 영역에서 3축 Embree 광선 패리티(`multiple_hits=True`, 경계
+스침 방지를 위한 미세 무리수 오프셋 적용)로 병렬 복셀화(`_voxelize_kept_solids`)하고,
+3축 중 2축 이상이 내부로 판정한 복셀을 솔리드 $S[i,j,k]=1$ 로 표시합니다(1복셀 미만의
+극박판 부품만 표면 교차 폴백). 공기 영역은 $A = \neg S$ 입니다.
+
+**목 조임(throat-pinching) 기반 공동 분리.** 외관의 축 방향·원주면 나사구멍, 샤프트 주변
+리세스, 중앙 중공축 관통 보어는 외부와 연결되거나 국부 반경이 좁아 항상 외부 공기에
+남습니다. 각 공기 복셀에서 가장 가까운 솔리드 벽까지의 유클리드 거리(mm)를
+$D_A = \mathrm{EDT}(A)\cdot h$ 로 두면, $g/h \ge 0.75$ 일 때
 
 ```math
-O[i,j,k] = \mathbf{1}\!\left[\text{some ray hit voxel }(i,j,k)\right].
-```
-
-**밀폐 내부.** 공기는 $\neg O$ 이고, 외부 컴포넌트는 패딩된 모서리 복셀을 포함하는
-연결 요소입니다. 그러면
-
-```math
-\text{inside}_0 = \left\{\,x \in \neg O \;:\; \text{label}(x)\neq \text{label}(\mathbf{0})\,\right\}.
-```
-
-외부에서 도달할 수 없는 영역만 밀폐 공동으로 간주합니다. 따라서 개방형 관통홀이나
-슬롯은 공기가 경계와 연결되므로 **채워지지 않습니다**. 이것이 개방 창과 보어가 있어도
-외관이 보존되는 이유입니다.
-
-**간극 브리지(형태학적 닫힘).** 인접 부품은 로터/커버 간극, 베어링 끼워맞춤처럼 수십
-분의 1 mm 수준의 러닝 클리어런스로 떨어져 있는 경우가 많습니다.
-$r_c = g/h$ 에 대해
-
-```math
-D_O=\mathrm{EDT}(\neg O),\quad
-O_r = \left\{D_O \le r_c\right\},\quad
-\text{filled} = \left\{\,x \in \neg O_r : \text{label}(x)\neq \text{label}(\mathbf{0})\,\right\},
-```
-
-```math
-E = \left\{\,x : \mathrm{EDT}(\text{filled})(x) > r_c\,\right\}\ \cup\ O,
+O_{\text{open}} = \left\{\,x \in A \;:\; D_A(x) > g\,\right\},
 \qquad
-\text{inside} = \left\{\,x \in \neg E : \text{label}(x)\neq \text{label}(\mathbf{0})\,\right\}.
+C_{\text{seed}} = \left\{\,x \in O_{\text{open}} \;:\; \text{label}(x) \neq \text{label}(\mathbf{0})\,\right\},
 ```
-
-팽창 후 침식을 적용하면 복셀 단위에서 약 $2r_c$ 까지의 간극이 닫히면서 외곽 경계는
-유지됩니다. 이 닫힘 연산은 $r_c \ge 0.75$ 복셀(≈0.75 격자 피치)일 때만 적용되며, 그
-미만이면 원래의 밀폐 내부 $\text{inside}_0$ 를 그대로 사용합니다. 따라서 브리지 간극을 아주
-작게 설정해도 공동 형상이 왜곡되지 않습니다. 결과는 밀폐된 *엔벨로프(envelope)* 이고,
-그 안의 공기 부피가 부품 사이의 공동 부피입니다.
-
-**엄격한 내향 안전 여백.** $D_E=\mathrm{EDT}(E)$ 를 mm 단위로 두면
 
 ```math
-C_{\text{safe}} = \left\{\,x \in \text{inside} \;:\; D_E(x) \ge \max\!\left(\texttt{core\_inset\_mm},\ 1.6\,h\right)\right\}.
+C_{\text{base}} = \left\{\,x \in A \;:\; \mathrm{EDT}(\neg C_{\text{seed}})(x)\cdot h \le g + h\,\right\}
 ```
 
-이 여백이 코어 복셀이 외벽, 방열핀 골짜기, 리세스 포켓에 절대 닿지 않도록 보장합니다.
-즉 유지되는 모든 복셀은 엔벨로프 경계에서 최소 `inset` 만큼 떨어져 있습니다.
+을 계산합니다($+h$ 보정은 $D_A > g$ 의 격자 양자화로 인한 1복셀 벽면 틈을 제거합니다).
+$S \cup C_{\text{base}}$ 를 장벽으로 두고 모서리 $\mathbf{0}$ 에서 플러드 필을 수행하면
+정확한 외부 공기 $A_{\text{ext}}$(외부 공간, 모든 축·반경 나사구멍, 샤프트 주변 리세스,
+중앙 중공축)와 순수 내부 공동 $A_{\text{cav}} = A \setminus A_{\text{ext}}$ 가 분리됩니다.
 
-**26방향 하늘 가시성 제거.** 엔벨로프 내부이지만 원시 점유 격자에서는 **밀폐되지
-않았던** 복셀은 의심 대상입니다. 브리지된 엔벨로프만 닫았을 뿐, 실제로는 외부로 열린
-리세스에 있을 수 있기 때문입니다. 이런 복셀마다 26개 격자 방향(6면 + 12모서리 +
-8코너 법선)
+**안전 코어 및 제어된 내벽 용접 오버랩.** $D_{\text{ext}} = \mathrm{EDT}(\neg A_{\text{ext}})\cdot h$,
+$D_{\text{cav}} = \mathrm{EDT}(\neg A_{\text{cav}})\cdot h$ 로 두고, 넓은 개방 외부 공기
+$A_{\text{open}}$ 으로부터 $\max(\texttt{core\_inset\_mm}, 1.5h)$, 좁은 외부 통로로부터 $0.6h$
+이상 떨어진 내부 공동 복셀과, 외부 공기 보호 여백을 만족하는 인접 내벽 솔리드 용접 림을
+결합합니다.
+
+```math
+C_{\text{weld}} = \left\{\,x \in S \;:\; D_{\text{cav}}(x) \le \max(1.2, 2.0h)\ \land\ D_{\text{ext}}(x) \ge \min(\texttt{core\_inset\_mm}, \max(1.25, 1.6h))\,\right\},
+```
+
+```math
+C_{\text{safe}} = C_{\text{cav,safe}} \cup C_{\text{weld}}.
+```
+
+**26방향 하늘 가시성 제거.** 원시 공기 $A = \neg S$ 에서 완전히 밀폐되지 않았던
+$C_{\text{safe}}$ 의 공기 복셀마다 26개 격자 방향(6면 + 12모서리 + 8코너 법선)
 
 ```math
 \mathcal{D}_{26} = \left\{\frac{(d_x,d_y,d_z)}{\left\|(d_x,d_y,d_z)\right\|} \;:\; d_{x,y,z}\in\{-1,0,1\},\ (d_x,d_y,d_z)\neq\mathbf{0}\right\}
 ```
 
-으로 광선을 쏘고 하늘 가시 비율을 계산합니다.
+으로 광선을 쏘아 하늘 가시 비율 $\varsigma(x) \ge 0.15$ 인 복셀을 1복셀 안전 여백과 함께
+제거합니다(`ThreadPoolExecutor` 에서 4,000복셀 청크 병렬 평가).
 
-```math
-\varsigma(x)=\frac{1}{26}\sum_{\mathbf{d}\in\mathcal{D}_{26}}
-\mathbf{1}\!\left[\text{ray } (x,\mathbf{d}) \text{ escapes}\right],
-\qquad
-x \text{ is carved if } \varsigma(x)\ge 0.15 .
-```
+**슬라이싱 축.** 축마다 최대 12개 구멍 채움 단면 $C$ 의 원형도
+$\kappa(C)=\pi r_{\max}^2 / |C|$ 평균이 가장 큰 축을 압출 방향으로 선택합니다.
 
-제거된 복셀은 안전 여백으로 1복셀 팽창합니다. 후보 복셀은 4,000개 청크 단위로
-동일한 `ThreadPoolExecutor` 에서 병렬 평가합니다(`intersects_any`). 15 % 임계값은
-좁은 슬릿과 드래프트 각도는 허용하면서, 외부로 시야가 넓게 열린 영역(방열핀 사이,
-카운터보어, 케이블 채널)은 확실히 걸러냅니다.
+**해석적 프리미티브 추출(2D 구멍 및 중공축 보존).** 기본 슬래브 두께
+$w=\max(2,\mathrm{round}(3/h))$ 복셀(≈3 mm)에서 출발해 누적 단면 $\mathrm{IoU} \ge 0.94$
+이고 내부 구멍 면적이 15 % 이상 급증하지 않는 동안 슬래브를 탐욕적으로 확장하며, 슬래브
+단면은 교집합 $C_k = \bigcap_{j\in\text{slab}} C_{\text{safe}}[:,:,j]$ 으로 계산합니다.
+**단면 내부의 2D 구멍(중앙 중공축, 축 방향 보어 등)은 절대 채우지 않으며**, 20 mm² 이상인
+각 연결 요소를 다음 3종의 순수 해석적 B-Rep 프리미티브로 변환합니다.
 
-**슬라이싱 축.** 축마다 최대 12개 단면 $C$ 를 원형도로 평가합니다.
+- **솔리드 원통**: 구멍이 없고 원형도 $\ge 0.84$, 무게중심 기준 내접 반지름 $r^{\ast}\ge 2.5$ mm
+  일 때 생성하며, 인접 동축 원통은 보수적 반지름 $r_{\text{merged}}=\min(r_1,r_2)-\tfrac{1}{2}\Delta c$
+  로 병합합니다.
+- **동축 중공 원통 튜브**: 외곽이 원형($\ge 0.84$)이고 $r_{\text{out}}$ 내부의 모든 구멍이
+  동심 내경 $r_{\text{in}}$ 안에 포함되며 벽 두께 $r_{\text{out}}-r_{\text{in}}\ge 1.5$ mm, 환형
+  충족률 $\ge 0.78$ 일 때 `BRepBuilderAPI_MakeFace`(반전 내부 원 와이어 추가) +
+  `BRepPrimAPI_MakePrism` 으로 생성하여 중공축을 완전히 개방 상태로 유지하면서 주변
+  공동만 정밀하게 채웁니다.
+- **구멍 보존 폴리곤 프리즘**: 1복셀 침식 단면의 외곽 CCW 윤곽선과 모든 내부 구멍의 CW
+  윤곽선을 `approximate_polygon` 으로 단순화해 압출합니다.
 
-```math
-\kappa(C)=\frac{\pi\,r_{\max}^2}{|C|},
-\qquad r_{\max}=\max\mathrm{EDT}(C),
-```
-
-평균 $\kappa$ 가 가장 큰 축을 압출 방향으로 사용합니다. 가장 둥근 단면을 만드는 축을
-고르면 해석적 원통(저렴하고 매끄러움)의 수가 최대화되고 폴리곤 근사 오차가 최소화됩니다.
-
-**해석적 프리미티브 추출.** 기본 슬래브 두께 $w=\max(2,\mathrm{round}(3/h))$
-복셀(≈3 mm)에서 출발해, 누적 단면이 일정하게 유지되는 동안 슬라이스 축 방향으로
-슬래브를 **탐욕적으로 확장**합니다.
-
-```math
-\frac{\left|\,\bigcap_{j=w_0}^{w_{\text{end}}+1} C_{\text{safe}}[:,:,j]\,\right|}
-     {\left|\,\bigcup_{j=w_0}^{w_{\text{end}}+1} C_{\text{safe}}[:,:,j]\,\right|}
-\;\ge\; 0.94 ,
-```
-
-연속 슬래브 사이는 이음새를 피하려고 $\max(0.25,0.45h)$ 만큼 겹쳐 진행합니다. 슬래브
-$k$ 의 단면은 항상 슬래브 내 모든 복셀 슬라이스의 **교집합**입니다.
-
-```math
-C_k = \bigcap_{j\in\text{slab}} C_{\text{safe}}[:,:,j],
-```
-
-따라서 공동이 좁아지는 구간에서도 $C_{\text{safe}}$ 내부 포함(containment)이
-보장되면서, 긴 직선 보어나 사각 하우징은 수십 개의 3 mm 슬라이스 대신 하나의 긴 해석적
-프리미티브로 통합됩니다. 구멍을 채우고 20 mm² 미만의 연결 요소는 버린 뒤, 각 요소를
-다음 중 하나로 만듭니다.
-
-- 내접 반지름 $r^{\ast}=h\max\mathrm{EDT}$ 가 $r^{\ast}\ge 2.5$ mm 이고
-  $\pi r^{\ast 2}/|C_k|\ge 0.84$ 이면 **원통**(반지름 $\max(r^{\ast}-0.1,0.5)$ mm)으로 만들고,
-  인접한 동축 원통(중심 이동 $\Delta c \le 0.25$ mm, $|\Delta r| \le 0.35$ mm)은
-  보수적 반지름 $r_{\text{merged}} = \min(r_1, r_2) - \tfrac{1}{2}\Delta c$ 의 단일
-  원통으로 추가 병합해 원래 두 원통 내부 포함을 수학적으로 보장합니다. 또는
-- 가장 큰 윤곽선에서 만든 **폴리곤 프리즘** — `approximate_polygon` 으로
-  $\max(0.75, 0.55/h)$ **윤곽선 픽셀** 허용 오차로 단순화한 뒤 슬라이스 축으로
-  압출합니다.
-
-둘 다 정확한 해석적 B-Rep 프리미티브(`BRepPrimAPI_MakeCylinder`,
-`BRepBuilderAPI_MakeFace` + `BRepPrimAPI_MakePrism`)이므로, 내보낸 STEP 의 채움
-영역은 평면과 원통만으로 구성됩니다. 삼각화된 "복셀 느낌"은 없습니다.
+세 종류 모두 평면과 원통으로만 이루어진 순수 해석적 B-Rep 프리미티브이므로 내보낸 STEP
+파일에 삼각화된 "복셀 느낌"이 전혀 남지 않습니다.
 
 ### 4.4 정밀 우선 불리언 Fuse
 
@@ -626,9 +587,7 @@ V' \ge 0.95\,V .
 Fuse 후 솔리드가 둘 이상 남으면, 가까운 아일랜드는 삭제하지 않고 **숨은 내부 핀**으로
 연결합니다. 주 바디 $M$ (최대 부피)과 아일랜드 $I$ 에 대해
 
-**단계 1 — 내부 포함 여부 확인.** $I$ 가 $M$ 안에 완전히 들어 있으면 건너뜁니다.
-바운딩 박스가 중첩되고 **동시에**
-`BRepClass3d_SolidClassifier(M, centroid(I)) == TopAbs_IN` 인 경우입니다.
+**단계 1 — 내부 포함 여부 확인.** $I$ 가 $M$ 안에 완전히 들어 있을 때만 건너뜁니다(`_is_solid_inside`). 즉 바운딩 박스가 중첩되고 무게중심이 `TopAbs_IN` 이며 **동시에** X/Y/Z 극점 및 최대 64개의 균등 샘플링 경계 정점이 모두 `TopAbs_IN`/`TopAbs_ON` 인 경우에만 내부로 판정합니다. 경계 정점 중 단 1개라도 외부(`TopAbs_OUT`, 예: 내부 캐리어 PCB에 붙어 외부 개구부로 돌출된 `XT60` 전원 커넥터)에 있으면 외관 아일랜드로 보존합니다.
 
 **단계 2 — 최근접 표면 쌍 탐색.** 테셀레이션된 표면(주 바디와 아일랜드를
 `mesh_shapes_in_parallel_buckets` 로 0.25 mm 일괄 병렬 메싱)에서 최근접 정점 쌍을
@@ -663,14 +622,18 @@ Fuse 하고(각각 쌍 가드 적용), 결과가 단일 솔리드인지 확인�
 
 `ShapeUpgrade_UnifySameDomain(shape, unifyEdges=True, unifyFaces=True,
 concatBSplines=False)` 는 동일 평면/동일 원통 면과 공유 엣지를 병합합니다(보통 불리언
-분할로 조각난 면을 원래 모델링 면으로 되돌립니다). 병합이 병리적으로 이음새를 다시
-열 수 있으므로, 다음 조건을 모두 만족할 때만 결과를 채택합니다.
+분할로 조각난 면을 원래 모델링 면으로 되돌립니다). 이때 베어링 볼(`GeomAbs_Sphere`)이나
+레이스 홈(`GeomAbs_Torus`) 같은 이중 곡률 패치가 360° 닫힌 주기 곡면으로 합쳐지면 3D
+커브 전용 STEP 내보내기 과정에서 극점/이음새 방향이 뒤집혀 서피스로 깨질 수 있으므로,
+모든 구면·토러스 면의 경계 엣지는 `KeepShape` 로 보호합니다. 또한 병합이 병리적으로
+이음새를 다시 열 수 있으므로, 다음 조건을 모두 만족할 때만 결과를 채택합니다.
 
 ```math
 \text{solids}'=\text{solids},\qquad
 \text{shells}'\le\text{shells},\qquad
 \text{watertight}'=\text{true},\qquad
-\frac{|V'-V|}{V}<0.01 .
+\frac{|V'-V|}{V}<0.01,\qquad
+\frac{|A'-A|}{A}<0.02 .
 ```
 
 그렇지 않으면 병합 전 형상을 유지합니다.
@@ -695,7 +658,7 @@ concatBSplines=False)` 는 동일 평면/동일 원통 면과 공유 엣지를 �
 
 각 결함 유형은 엄격한 부피·유효성·공차 가드 아래에서 명시적으로 처리합니다.
 
-### 5.1 엄격한 2-매니폴드 힐링 및 Parasolid 엣지 정밀도 보장
+### 5.1 엄격한 2-매니폴드 힐링, 원추 꼭짓점 평면화 및 Parasolid 정밀도 보장
 
 1. **Boolean 내부 슬릿·초미세 엣지 가드 (`_batch_fuse_safe`, `_fuse_two_safe`).**
    정밀 $\text{fuzzy}=0$ 결합 성공 직후 $O(N)$ 외곽 쉘 감사를 통해 `TopAbs_INTERNAL` 엣지와
@@ -705,14 +668,23 @@ concatBSplines=False)` 는 동일 평면/동일 원통 면과 공유 엣지를 �
    유효성이 유지되고 결함 지표가 엄격히 감소할 때만 채택합니다.
 2. **비매니폴드 엣지·정점 힐링 (`_heal_non_manifold_topology`).**
    주기 곡면 분할 직전, 인접 면이 3개 이상인 비매니폴드 엣지와 인접 면 팬이 2개 이상으로
-   분리된 핀치 정점을 $O(N)$ 탐색으로 검출합니다. 각 제로-두께 접촉에 미세 해석적
-   캡슐/파이프 또는 구($r = 0.05\text{ mm}$, 잔여 시 1회 $0.10\text{ mm}$)를 결합한 뒤
-   내부 공동 제거 및 외향 정렬을 수행해 부피 변화 없이($<0.01\%$) 엄격한 2-매니폴드 경계를
-   복원합니다.
-3. **정밀도 미만 엣지 정리 (`_collapse_sub_precision_edges`).**
-   3D 커브 STEP 정규화 후에도 $5\times 10^{-5}\text{ mm}$ (Parasolid $10^{-5}\text{ mm}$ 의
-   5배 여유) 미만의 비퇴화 엣지가 남아 있으면 `ShapeFix_Wireframe.FixSmallEdges()`
-   (`precision=5e-5`, `maxTolerance=1e-4`)로 엣지 공차 팽창 없이 정리합니다.
+   분리된 핀치 정점을 $O(N)$ 탐색으로 검출합니다. 직선(`GeomAbs_Line`) 비매니폴드 엣지는
+   반경 방향 정렬 **6평면 직사각 용접 바**로 치유해 구-원통 접선 공차 팽창을 방지하고,
+   곡선 엣지·핀치 정점은 미세 파이프/구 및 로컬 블록으로 결합합니다. 엔티티가 다수(`>6`)인
+   경우 고속 완화 배치 패스를 우선 적용하며, 내부 공동 제거 및 외향 정렬 후 부피 변화 없이
+   ($<0.01\%$) 엄격한 2-매니폴드 경계를 복원합니다.
+3. **특이 원추 꼭짓점 평면화 (`_truncate_degenerate_cone_apexes`).**
+   중심 드릴 팁이나 카운터싱크 꼭짓점처럼 반지름 0인 퇴화 꼭짓점(`GeomAbs_Cone` +
+   `BRep_Tool.Degenerated_s`)이 존재하면 SolidWorks/Parasolid에서 축을 지나는 단면 절단 시
+   절단 실패가 발생할 수 있습니다. 미세 절두체 절단(통상 약 $0.15\text{ mm}$)으로 특이
+   꼭짓점을 깔끔한 평면 캡으로 치환해 단면 절단 안정성을 보장합니다.
+4. **정밀도 미만 엣지 정리 및 3D 와이어 자기교차·접선 첨점 치유.**
+   주기 곡면 분할과 3D 커브 STEP 정규화 후 `$5\times 10^{-5}\text{ mm}$`(이어서 엄격한 공차
+   가드 아래 `$10^{-3}\text{ mm}$`) 미만 비퇴화 엣지를 `_collapse_sub_precision_edges` 로 정리합니다.
+   이어서 `_heal_self_intersecting_wires` 가 인접 엣지의 2D pcurve 교차(`Geom2dAPI_InterCurveCurve`)를
+   검출해 공유 3D 정점을 0.0이 아닌 보조 교차점으로 스냅하고, `_heal_overlapping_tangent_cusps` 가
+   외접 필렛 간 서브마이크론 중첩(`NbSegments() > 0`)으로 무효화된 접선 첨점 위에
+   $0.05\text{ mm}$ 국소 용접 블록을 결합해 `BRepCheck` 유효성을 복구합니다.
 
 ### 5.2 주기 곡면 분할과 와이어 힐링
 
@@ -749,11 +721,15 @@ write.precision.val     = clamp(avg_tolerance, 1e-5, min(1e-3, 0.5 * min_edge_le
 메모리 상의 형상이 **외부 뷰어가 보게 될 pcurve 와 공차를 정확히** 갖도록 합니다.
 즉 오래된 메모리 pcurve 가 이식성 문제를 가릴 수 없습니다.
 
-### 5.4 메쉬를 막는 슬리버, 내접 핀치 와이어와 클리핑 캡핑
+### 5.4 메쉬를 막는 슬리버, 핀치 와이어와 클리핑 캡핑
 
 OCCT 의 음영 솔리드 탐색은 뷰어 편차에서 **단 하나의 면이라도** NULL 삼각화를 내면
-솔리드를 *Opened* 로 분류합니다. 감사(audit)는 CAD Assistant 의 프로파일을
-재현합니다.
+솔리드를 *Opened* 로 분류합니다. 반환 전 `_clean_micro_sliver_faces` 가 0-면적 또는
+$10^{-4}\text{ mm}^2$ 미만 퇴화 슬리버(`ShapeFix_FixSmallFace`, `2.5e-3`–`5e-3 mm`)를
+사전 정리하고, `_split_thin_two_edge_lenses` 가 2~4엣지 고종횡비 초박형 곡면 크레센트
+($A / L_{\max} < 0.06\text{ mm}$, 종횡비 $> 80$)의 긴 곡선 엣지를 4분할합니다.
+
+이어서 `_audit_prs_closed_meshing` 이 CAD Assistant 의 편차 프로파일을 재현합니다.
 
 ```math
 (\text{relative},\ \text{angular}) \in \{(0.001,0.50),\ (0.001,0.35)\},
@@ -761,59 +737,35 @@ OCCT 의 음영 솔리드 탐색은 뷰어 편차에서 **단 하나의 면이�
 (\text{absolute},\ \text{angular}) \in \{(0.001,\ldots,0.004)\,L_{\max},\ 0.35\}.
 ```
 
-감사를 **먼저** 수행하며 실패한 면이 0개이면 즉시 반환해 실제 미세 형상(예: 0.01 mm
-커넥터 단차)을 붕괴시키거나 공차를 팽창시키지 않습니다. 실패한 면이 있을 때만 유효성·
-워터타이트·공동·부피·비매니폴드·최대 엣지 공차 가드 아래에서 세 가지 단계적 복구를 순서대로
-시도합니다.
+모든 프로파일에서 실패한 면이 0개이면 실제 미세 형상을 건드리지 않고 즉시 반환합니다.
+실패한 면이 있을 때만 유효성·워터타이트·공동·부피·비매니폴드·최대 엣지 공차 가드 아래에서
+다섯 단계 복구를 순서대로 수행합니다.
 
 **Step A — 점진적 정밀 슬리버 제거.** `ShapeFix_FixSmallFace` 를
 $(10^{-3},\, 5\times 10^{-3},\, 1.5\times 10^{-2})\text{ mm}$ 순으로 보수적으로 적용하며,
 미메싱 면이 실제로 줄어들고 최대 엣지 공차가 $\max(1.25\,\tau_{\max},\, 10^{-3}\text{ mm})$
 이내로 유지될 때만 채택합니다.
 
-**Step B — 정밀 곡선 엣지 중점 분할.** 실패한 면에 대해서만 긴 곡선 엣지를 **정확히
-중점 분할** (`_split_edge_exact_subedges`)합니다. 서브 엣지는 같은 3D 커브 위에
-있으므로 기하 오차가 정확히 0이고, 뷰어 테셀레이션의 최대 현(chord) 새지타가
-줄어듭니다. 반지름 $R$, 각도 $\theta$ 인 원호의 현 편차는
+**Step B — 내접 홀 및 단일 와이어 핀치 허리 분할.** 실패한 평면에는 내부 원형 홀이
+외곽 경계와 한 점 $p_{\text{pinch}}$ 에서 내접($\mathrm{dist} < 10^{-2}\text{ mm}$)하거나,
+단일 외곽 와이어의 마주 보는 호들이 $5$–$250\,\mu\text{m}$ 간격으로 좁게 조여들어
+`BRepMesh_IncrementalMesh` 가 `IMeshData_SelfIntersectingWire` 를 내는 경우가 있습니다.
+`_split_tangent_pinch_wire_faces` 는 핀치 지점의 동위치 정점을 통합한 뒤
+`BRepAlgoAPI_Section` + `BRepFeat_SplitShape` 로 접점 방향 또는 최단 비인접 허리를
+절단(**기하 오차 0.0 mm**, 최대 3회 반복)합니다.
 
-```math
-\delta \approx R\left(1-\cos\frac{\theta}{2}\right) \approx \frac{R\,\theta^2}{8},
-```
+**Step C — 잔여 극미세 슬리버의 정밀 `Defeaturing`.** 허리 분할 후 고립된
+극미세 미메시 슬리버($A < 0.05\text{ mm}^2$)가 남아 있으면 `BRepAlgoAPI_Defeaturing`
+으로 제거해 인접 곡면을 정확한 교선으로 연장 결합합니다.
 
-이므로 $\theta$ 를 절반으로 줄이면 편차가 1/4 로 줄고, 면 수는 늘지 않습니다.
+**Step D — 단계적 곡선 엣지 분할 (`n = 2 -> 4 -> 8`).** 남은 실패 면($\le 16$ 비퇴화
+엣지)의 곡선 엣지를 동일 3D 커브 위에서 정밀 분할(`_split_edge_exact_subedges`)해
+기하 오차 0으로 현 새지타($\delta \approx R\theta^2 / 8$)를 줄입니다.
 
-**Step C — 내접 핀치 와이어 홀 분할.** 일부 CAD 모델의 평면에는 중심 거리 $d$, 반지름
-$r$ 인 내부 원형 홀 와이어가 반지름 $R = d + r$ 인 외곽 경계 와이어와 단 한 점
-$p_{\text{pinch}}$ 에서 정확히 내접(tangent pinch-point)하는 경우가 있습니다. Parasolid
-기반 뷰어(eDrawings 등)는 이러한 내접 위상을 허용하지만, OCCT 의 `STEPControl_Reader`
-는 STEP `UNCERTAINTY` 공차 내에서 접점 부근 엣지 끝점 파라미터를 미세하게 후퇴시키므로
-외곽 와이어와 내부 와이어 사이에 서로 반대 방향의 미세 닫힘 선분이 겹치게 됩니다.
-이로 인해 `BRepMesh_IncrementalMesh` 가 해당 면 전체에서
-`IMeshData_SelfIntersectingWire | IMeshData_Failure`(삼각형 0개) 오류를 내며, CAD
-Assistant 에서 해당 면이 사라지고 솔리드가 *Opened* 로 강등됩니다.
-
-`_split_tangent_pinch_wire_faces` 는 **기하 오차 0.0 mm** 로 이 문제를 자동 해결합니다.
-
-- 실패한 평면에서 $\mathrm{dist}(W_{\text{in}}, W_{\text{out}}) < 10^{-2}\text{ mm}$
-  인 내접 내부 와이어 $W_{\text{in}}$ 을 탐지(`BRepExtrema_DistShapeShape`)하고,
-  접점 $p_{\text{pinch}}$ 에 미병합 동위치 정점 쌍이 있으면 `ShapeBuild_ReShape`
-  (`TopAbs_FORWARD`)로 통합하여 8자형 보우타이 와이어 생성을 방지합니다.
-- 홀 중심 $c$ 를 면 평면 $\Pi$ 에 투영한 뒤, $c$ 를 지나고 평면 내 접점 방향 벡터
-  $\mathbf{n}_{\text{cut}}$ 을 법선으로 하는 절단 평면(공통 접선과 평행)을 구성합니다.
-
-```math
-\mathbf{n}_{\text{cut}} = \mathrm{proj}_{\Pi}\!\left(p_{\text{pinch}} - c\right).
-```
-
-- 절단 평면을 실패한 면과만 교차(`BRepAlgoAPI_Section`)한 뒤, 인접한 무관한 홀을 건드리지
-  않도록 $W_{\text{in}}$ 경계에 직접 닿는 국소 현(chord) 엣지
-  ($\min(\mathrm{dist}(v_1, W_{\text{in}}), \mathrm{dist}(v_2, W_{\text{in}})) < 0.05\text{ mm}$)만
-  선별해 `BRepFeat_SplitShape` 로 분할하고, `ShapeFix_Shape` 및 3D 커브 STEP 왕복 후
-  CAD Assistant 의 5개 Deflection 프로파일 전체를 재감사합니다.
-
-내접 홀이 원래 평면 그대로 깔끔한 단일 외곽 와이어 초승달 서브 페이스들로 분리되어,
-부피와 표면적을 100 % 동일하게 유지하면서도 CAD Assistant 에서 모든 면이 정상 Closed
-Solid 및 단면 캡핑으로 렌더링됩니다.
+**Step E — 곡률-폭 적응형 새지타 분할 + 후속 핀치 분할.** 편심 초박형 곡면 크레센트
+(성긴 Deflection의 현 편차가 폭 $w$ 를 초과하고 양끝 바늘 첨점이 좁혀진 형상)는
+목표 현 길이 $\max(\sqrt{0.5\,R\,w},\, 0.2\text{ mm})$ ($n\in[4,24]$)로 분할한 뒤
+최대 2회 핀치 허리 분할을 연달아 수행해 모든 프로파일 미메시 면을 `0` 으로 만듭니다.
 
 ### 5.5 최종 검증
 
@@ -1080,8 +1032,8 @@ $K$ = 샘플당 광선 수, $R_{\text{grid}}$ = 코어 격자 해상도라 하�
 | 프리셋 | 시점 | 격자 | 용도 |
 | :--- | :---: | :---: | :--- |
 | Fast | 26 | 112 | 빠른 반복, 명확한 형상 |
-| Standard | 64 | 160 | 기본 |
-| Fine | 162 | 200 | 얇은 리브, 소형 볼트, 모호한 부품 |
+| Standard | 64 | 160 | 속도·정밀도 균형 |
+| Fine | 162 | 200 | **기본값**; 얇은 리브, 소형 볼트, 리세스 캐리어 부품 |
 
 격자 간격 $s$ 를 절반으로 줄이면 광선 수는 4배가 되지만 Cauchy 추정에 쓰이는 발자국
 면적도 1/4 이 됩니다. 두 추정기가 함께 수렴하므로 *비율*은 안정적이고 노이즈 바닥만

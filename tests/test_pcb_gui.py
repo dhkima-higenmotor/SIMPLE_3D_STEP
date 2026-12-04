@@ -504,3 +504,54 @@ def test_add_idf_dialog_attaches_to_unlinked_step_or_adds_new_idf_only(
     assert pcb_panel._items[1].bdf_path == bdf_standalone.resolve()
     assert pcb_panel._items[1].ldf_path == ldf_standalone.resolve()
     assert pcb_panel._items[1].idf_label == "IDF Only (bdf+ldf)"
+
+
+def test_pcb_panel_reset_parameters_button_position_and_behavior(pcb_panel: PcbPanel) -> None:
+    """[Reset Parameters] sits directly left of [Parameters] and restores PCB defaults."""
+    from simple_3d_step.config import load_config, save_config
+
+    pcb_panel.update()
+    assert pcb_panel._tb_reset_params.cget("text") == "Reset Parameters"
+    assert pcb_panel._tb_params.cget("text") == "Parameters"
+    reset_right = pcb_panel._tb_reset_params.winfo_x() + pcb_panel._tb_reset_params.winfo_width()
+    assert reset_right <= pcb_panel._tb_params.winfo_x()
+
+    # Seed non-PCB settings on disk to ensure PCB reset does not clobber Single/Batch settings
+    disk_cfg = load_config(pcb_panel._config_path)
+    disk_cfg.num_views = 64
+    disk_cfg.core_bridge_gap_mm = 4.5
+    disk_cfg.pcb_simplify_leads = False
+    save_config(disk_cfg, pcb_panel._config_path)
+
+    # Modify PCB spinbox controls and save
+    pcb_panel._hole_limit_var.set("2.4")
+    pcb_panel._exclude_small_var.set("3.5")
+    pcb_panel._min_bright_var.set("0.30")
+    pcb_panel._keep_simple_var.set("12")
+    pcb_panel._on_save_params()
+
+    # Click [Reset Parameters]
+    pcb_panel._tb_reset_params.invoke()
+    pcb_panel.update()
+
+    defaults = AppConfig()
+    assert pcb_panel._hole_limit_var.get() == f"{defaults.pcb_min_board_hole_mm:g}"
+    assert pcb_panel._exclude_small_var.get() == f"{defaults.pcb_exclude_small_part_mm:g}"
+    assert pcb_panel._min_bright_var.get() == f"{defaults.pcb_min_color_brightness:.2f}"
+    assert pcb_panel._keep_simple_var.get() == f"{defaults.pcb_preserve_simple_max_faces}"
+    assert pcb_panel._pcb_cfg.min_board_hole_mm == pytest.approx(defaults.pcb_min_board_hole_mm)
+    assert pcb_panel._pcb_cfg.exclude_small_part_mm == pytest.approx(defaults.pcb_exclude_small_part_mm)
+    assert pcb_panel._pcb_cfg.min_color_brightness == pytest.approx(defaults.pcb_min_color_brightness)
+    assert pcb_panel._pcb_cfg.preserve_simple_max_faces == defaults.pcb_preserve_simple_max_faces
+    assert pcb_panel._pcb_cfg.simplify_leads is True
+
+    reloaded = load_config(pcb_panel._config_path)
+    assert reloaded.pcb_min_board_hole_mm == pytest.approx(0.8)
+    assert reloaded.pcb_exclude_small_part_mm == pytest.approx(0.0)
+    assert reloaded.pcb_min_color_brightness == pytest.approx(0.12)
+    assert reloaded.pcb_preserve_simple_max_faces == 55
+    assert reloaded.pcb_simplify_leads is True
+    # Single/Batch fields untouched
+    assert reloaded.num_views == 64
+    assert reloaded.core_bridge_gap_mm == pytest.approx(4.5)
+

@@ -133,3 +133,73 @@ def generate_open_cavity_box_step(out_path: Path) -> Path:
         ],
         out_path,
     )
+
+
+def generate_hollow_shaft_reducer_step(out_path: Path) -> Path:
+    """Scenario D: Compact hollow-shaft reducer assembly testing all exterior-preservation invariants.
+
+    Features:
+      - Outer cylindrical housing (R=40, Z=0..40) with internal annular gearbox cavity (R=28, Z=8..32).
+      - 8x axial blind screw holes (D=3.4 mm, depth=10 mm) on top face Z=40 at bolt radius R=34.
+      - 8x circumferential radial screw holes (D=2.6 mm, depth=6 mm) around perimeter at Z=20.
+      - Top & bottom annular recesses around the central shaft (R=6..11, Z=0..6 and Z=34..40).
+      - Two-piece central hollow shaft (R_out=6.0) with a 0.8 mm internal running clearance at Z=19.6..20.4:
+        upper sleeve (Z=20.4..42, inner bore D=6.0 mm) + lower sleeve (Z=-2..19.6, inner bore D=3.6 mm).
+      - Hidden internal gear ring inside the annular chamber (R=10..24, Z=14..26).
+    """
+    import math
+
+    # Outer cylindrical housing (R=40, Z=0..40) with internal chamber (R=28, Z=8..32)
+    outer = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 40.0, 40.0).Shape()
+    chamber = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 8.0), gp_Dir(0, 0, 1)), 28.0, 24.0).Shape()
+    housing = BRepAlgoAPI_Cut(outer, chamber).Shape()
+
+    # Central through opening in top & bottom walls for the shaft + exterior bearing recesses
+    shaft_open = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, -1.0), gp_Dir(0, 0, 1)), 6.0, 42.0).Shape()
+    housing = BRepAlgoAPI_Cut(housing, shaft_open).Shape()
+    top_recess = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 34.0), gp_Dir(0, 0, 1)), 11.0, 7.0).Shape()
+    bot_recess = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, -1.0), gp_Dir(0, 0, 1)), 11.0, 7.0).Shape()
+    housing = BRepAlgoAPI_Cut(BRepAlgoAPI_Cut(housing, top_recess).Shape(), bot_recess).Shape()
+
+    # 8x axial blind screw holes on top face (D=3.4 mm, depth=10 mm: Z=30..40) at R=34
+    for k in range(8):
+        ang = math.radians(k * 45.0 + 22.5)
+        hx, hy = 34.0 * math.cos(ang), 34.0 * math.sin(ang)
+        h_cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(hx, hy, 30.0), gp_Dir(0, 0, 1)), 1.7, 11.0).Shape()
+        housing = BRepAlgoAPI_Cut(housing, h_cyl).Shape()
+
+    # 8x circumferential radial screw holes at Z=20 (D=2.6 mm, depth=6 mm: R=34..40)
+    for k in range(8):
+        ang = math.radians(k * 45.0)
+        dx, dy = math.cos(ang), math.sin(ang)
+        r_cyl = BRepPrimAPI_MakeCylinder(
+            gp_Ax2(gp_Pnt(34.0 * dx, 34.0 * dy, 20.0), gp_Dir(dx, dy, 0.0)),
+            1.3,
+            8.0,
+        ).Shape()
+        housing = BRepAlgoAPI_Cut(housing, r_cyl).Shape()
+
+    # Upper hollow shaft sleeve (R_out=6.0, R_in=3.0, Z=20.4..42.0)
+    up_out = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 20.4), gp_Dir(0, 0, 1)), 6.0, 21.6).Shape()
+    up_in = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 20.0), gp_Dir(0, 0, 1)), 3.0, 22.5).Shape()
+    upper_shaft = BRepAlgoAPI_Cut(up_out, up_in).Shape()
+
+    # Lower hollow shaft sleeve (R_out=6.0, R_in=1.8, Z=-2.0..19.6) — 0.8 mm running gap at Z=19.6..20.4
+    lo_out = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, -2.0), gp_Dir(0, 0, 1)), 6.0, 21.6).Shape()
+    lo_in = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, -2.5), gp_Dir(0, 0, 1)), 1.8, 22.5).Shape()
+    lower_shaft = BRepAlgoAPI_Cut(lo_out, lo_in).Shape()
+
+    # Hidden internal gear ring inside chamber (should be dropped by visibility analysis)
+    g_out = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 14.0), gp_Dir(0, 0, 1)), 24.0, 12.0).Shape()
+    g_in = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 13.5), gp_Dir(0, 0, 1)), 10.0, 13.0).Shape()
+    inner_gear = BRepAlgoAPI_Cut(g_out, g_in).Shape()
+
+    return _write_named_assembly(
+        [
+            ("EXT_HOUSING", housing),
+            ("EXT_UPPER_HOLLOW_SHAFT", upper_shaft),
+            ("EXT_LOWER_HOLLOW_SHAFT", lower_shaft),
+            ("INT_GEAR_RING", inner_gear),
+        ],
+        out_path,
+    )

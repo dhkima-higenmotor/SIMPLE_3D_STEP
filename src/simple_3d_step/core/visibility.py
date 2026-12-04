@@ -344,10 +344,20 @@ def analyze_visibility(
     for part in assembly.parts:
         part.visibility_score = max(part.visible_area_ratio, part.escape_ratio)
 
+        # Large carrier parts (e.g. PCBs visible through an exterior connector cutout) can have
+        # substantial direct outside-in Pass-1 exposure (>= 500 hits & >= 12 mm^2) while their
+        # large hidden interior area dilutes visible_area_ratio slightly below min_visible_ratio.
+        visible_area_mm2 = part.surface_area * part.visible_area_ratio
+        has_strong_direct_exposure = (
+            part.ray_hits >= 500
+            and visible_area_mm2 >= 12.0
+            and part.visible_area_ratio >= config.min_visible_ratio * 0.2
+        )
+
         is_too_small = (
             config.min_part_volume_mm3 > 0.0 and part.volume < config.min_part_volume_mm3
         )
-        if part.visibility_score >= config.min_visible_ratio and not is_too_small:
+        if (part.visibility_score >= config.min_visible_ratio or has_strong_direct_exposure) and not is_too_small:
             part.auto_status = PartStatus.EXTERNAL
             if not part.user_overridden:
                 part.keep = True

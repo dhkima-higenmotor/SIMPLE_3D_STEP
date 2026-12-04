@@ -347,6 +347,30 @@ class ControlPanel(tk.Frame):
             step_schema=self._schema_var.get() or "AP214",
         )
 
+    def apply_app_config(self, cfg: AppConfig) -> None:
+        """Apply an AppConfig's Single/Batch parameter values to all UI controls."""
+        self._num_views_var.set(int(cfg.num_views))
+        self._grid_res_var.set(int(cfg.grid_resolution))
+        self._min_vis_pct_var.set(float(cfg.min_visible_ratio_pct))
+        self._min_vol_var.set(0.0)
+        self._pass2_var.set(bool(cfg.enable_pass2_verify))
+        self._fill_core_var.set(bool(cfg.fill_internal_core))
+        self._bridge_gap_var.set(float(cfg.core_bridge_gap_mm))
+        self._core_inset_var.set(float(cfg.core_inset_mm))
+        self._connect_islands_var.set(bool(cfg.connect_floating_parts))
+        self._island_gap_var.set(float(cfg.max_island_gap_mm))
+        self._remove_holes_var.set(bool(cfg.remove_small_holes))
+        self._max_hole_dia_var.set(float(cfg.max_hole_diameter))
+        self._unify_var.set(bool(cfg.unify_same_domain))
+        self._largest_only_var.set(bool(cfg.keep_largest_only))
+        self._schema_var.set(cfg.step_schema or "AP214")
+
+    def reset_to_defaults(self) -> AppConfig:
+        """Reset all Single/Batch parameter controls to the recommended AppConfig defaults."""
+        defaults = AppConfig()
+        self.apply_app_config(defaults)
+        return defaults
+
     def sync_to_app_config(self, cfg: AppConfig) -> None:
         cfg.num_views = int(self._num_views_var.get())
         cfg.grid_resolution = int(self._grid_res_var.get())

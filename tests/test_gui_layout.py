@@ -228,3 +228,85 @@ def test_custom_ui_font_live_update_and_settings_dialog_persistence(tmp_path: Pa
     finally:
         app._on_close()
 
+
+def test_single_mode_reset_parameters_button_position_and_behavior(tmp_path: Path) -> None:
+    """[Reset Parameters] sits directly left of [Parameters] and restores optimal defaults."""
+    from simple_3d_step.config import AppConfig, load_config, save_config
+
+    app = Simple3DStepApp()
+    try:
+        app.update()
+        # 1. Button label & placement strictly to the left of [Parameters] on Row 2
+        assert app._tb_reset_params.cget("text") == "Reset Parameters"
+        assert app._tb_params.cget("text") == "Parameters"
+        reset_right = app._tb_reset_params.winfo_x() + app._tb_reset_params.winfo_width()
+        assert reset_right <= app._tb_params.winfo_x()
+        assert app._toolbar_row2.winfo_reqwidth() <= app.winfo_width()
+
+        # 2. Seed shared/PCB/viewer fields on disk so we verify reset preserves them
+        custom_disk = load_config(app._config_path)
+        custom_disk.viewer_executable = r"C:\Custom\Viewer.exe"
+        custom_disk.ui_font_size = 12
+        custom_disk.pcb_min_board_hole_mm = 1.5
+        save_config(custom_disk, app._config_path)
+        app._config.viewer_executable = r"C:\Custom\Viewer.exe"
+        app._config.ui_font_size = 12
+
+        # 3. Mutate every Single/Batch parameter control away from defaults
+        cp = app._control_panel
+        cp._num_views_var.set(26)
+        cp._grid_res_var.set(96)
+        cp._min_vis_pct_var.set(4.5)
+        cp._min_vol_var.set(250.0)
+        cp._pass2_var.set(False)
+        cp._fill_core_var.set(False)
+        cp._bridge_gap_var.set(6.5)
+        cp._core_inset_var.set(0.5)
+        cp._connect_islands_var.set(False)
+        cp._island_gap_var.set(8.0)
+        cp._remove_holes_var.set(True)
+        cp._max_hole_dia_var.set(2.5)
+        cp._unify_var.set(False)
+        cp._largest_only_var.set(False)
+        cp._schema_var.set("AP203")
+
+        # 4. Invoke [Reset Parameters] button
+        app._tb_reset_params.invoke()
+        app.update()
+
+        defaults = AppConfig()
+        assert cp._num_views_var.get() == defaults.num_views == 162
+        assert cp._grid_res_var.get() == defaults.grid_resolution == 200
+        assert cp._min_vis_pct_var.get() == pytest.approx(defaults.min_visible_ratio_pct)
+        assert cp._min_vol_var.get() == pytest.approx(0.0)
+        assert cp._pass2_var.get() is defaults.enable_pass2_verify
+        assert cp._fill_core_var.get() is defaults.fill_internal_core
+        assert cp._bridge_gap_var.get() == pytest.approx(defaults.core_bridge_gap_mm)
+        assert cp._core_inset_var.get() == pytest.approx(defaults.core_inset_mm)
+        assert cp._connect_islands_var.get() is defaults.connect_floating_parts
+        assert cp._island_gap_var.get() == pytest.approx(defaults.max_island_gap_mm)
+        assert cp._remove_holes_var.get() is defaults.remove_small_holes
+        assert cp._max_hole_dia_var.get() == pytest.approx(defaults.max_hole_diameter)
+        assert cp._unify_var.get() is defaults.unify_same_domain
+        assert cp._largest_only_var.get() is defaults.keep_largest_only
+        assert cp._schema_var.get() == defaults.step_schema
+
+        # 5. Persisted to config.json without clobbering viewer/font/PCB fields
+        reloaded = load_config(app._config_path)
+        assert reloaded.num_views == 162
+        assert reloaded.grid_resolution == 200
+        assert reloaded.core_bridge_gap_mm == pytest.approx(3.5)
+        assert reloaded.core_inset_mm == pytest.approx(2.0)
+        assert reloaded.remove_small_holes is False
+        assert reloaded.max_hole_diameter == pytest.approx(10.0)
+        assert reloaded.viewer_executable == r"C:\Custom\Viewer.exe"
+        assert reloaded.ui_font_size == 12
+        assert reloaded.pcb_min_board_hole_mm == pytest.approx(1.5)
+
+        # 6. Batch Mode reloaded the defaults automatically
+        assert app._batch_panel._config.num_views == 162
+        assert app._batch_panel._config.core_bridge_gap_mm == pytest.approx(3.5)
+    finally:
+        app._on_close()
+
+

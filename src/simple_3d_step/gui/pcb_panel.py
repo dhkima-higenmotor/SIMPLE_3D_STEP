@@ -239,7 +239,7 @@ class PcbPanel(tk.Frame):
             font=FONTS["heading"],
         ).pack(side=tk.LEFT)
 
-        # Collapsible [Parameters] toggle button matching Single Mode
+        # Collapsible [Parameters] toggle button + [Reset Parameters] to its left (matching Single Mode)
         self._tb_params = ttk.Checkbutton(
             title_row,
             text="Parameters",
@@ -247,7 +247,15 @@ class PcbPanel(tk.Frame):
             variable=self._params_visible_var,
             command=self._toggle_params_panel,
         )
-        self._tb_params.pack(side=tk.RIGHT, padx=(8, 0))
+        self._tb_params.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self._tb_reset_params = ttk.Button(
+            title_row,
+            text="Reset Parameters",
+            style="Toolbar.TButton",
+            command=self._on_reset_params,
+        )
+        self._tb_reset_params.pack(side=tk.RIGHT, padx=(8, 0))
 
         self._summary_var = tk.StringVar(value="No PCB files queued.")
         tk.Label(
@@ -610,6 +618,28 @@ class PcbPanel(tk.Frame):
         self._pcb_cfg = build_pcb_simplify_config(self._config)
         self._refresh_config_summary()
 
+    def _on_reset_params(self) -> None:
+        """Reset all PCB Mode parameters to recommended AppConfig defaults and persist."""
+        if self._running:
+            return
+        defaults = AppConfig()
+        self._config = load_config(self._config_path)
+        for fld in AppConfig.__dataclass_fields__:
+            if fld.startswith("pcb_"):
+                val = getattr(defaults, fld)
+                setattr(self._config, fld, list(val) if isinstance(val, list) else val)
+        self._sync_config_to_controls()
+        save_config(self._config, self._config_path)
+        self._pcb_cfg = build_pcb_simplify_config(self._config)
+        self._refresh_config_summary()
+        self._log_panel.append_log(
+            f"Reset PCB parameters to defaults and saved to {self._config_path.name} "
+            f"(hole<{self._pcb_cfg.min_board_hole_mm:g}mm · "
+            f"exclude<={self._pcb_cfg.exclude_small_part_mm:g}mm · "
+            f"minL={self._pcb_cfg.min_color_brightness:.2f} · "
+            f"keepSimple<={self._pcb_cfg.preserve_simple_max_faces}f)"
+        )
+
     def _on_save_params(self) -> None:
         if self._running:
             return
@@ -726,6 +756,7 @@ class PcbPanel(tk.Frame):
         self._spin_min_bright.configure(state=spin_state)
         self._spin_keep_simple.configure(state=spin_state)
         self._btn_save_params.configure(state=spin_state)
+        self._tb_reset_params.configure(state=spin_state)
 
     @staticmethod
     def _parse_nonneg_float(raw: str, default: float, upper: float) -> float:

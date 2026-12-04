@@ -90,8 +90,8 @@ class AssemblyModel:
 class VisibilityConfig:
     """Parameters controlling 2-Pass Embree ray-casting visibility analysis."""
 
-    num_views: int = 64                 # Fibonacci sphere viewpoints (Fast:26, Standard:64, Fine:162)
-    grid_resolution: int = 160          # Orthographic ray grid resolution per viewpoint (R x R)
+    num_views: int = 162                # Fibonacci sphere viewpoints (Fast:26, Standard:64, Fine:162)
+    grid_resolution: int = 200          # Orthographic ray grid resolution per viewpoint (R x R)
     linear_deflection_ratio: float = 0.0025  # Tessellation linear deflection ratio vs bbox diagonal
     angular_deflection: float = 0.5     # Tessellation angular deflection (rad)
     enable_pass2_verify: bool = True    # Reverse inside-out hemisphere verification for borderline/small parts

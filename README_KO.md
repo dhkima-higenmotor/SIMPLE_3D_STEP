@@ -36,7 +36,7 @@
 
 ![Single Mode 화면: 부품 분석과 정밀 B-Rep 솔리드화 완료 상태](docs/screenshots/gui_single_mode.png)
 
-상단 4단계 워크플로우 버튼(**Open STEP → 1. Analyze Parts → 2. Convert to Solid → Save Result**)은 파란색(Indigo)으로 강조되며 완료된 단계는 녹색 `✔`로 바뀌고, **Cancel** 버튼은 빨간색(Rose) 스타일로 표시됩니다. 부품 테이블에서 외관 부품은 유지(Keep), 숨은 내부 부품은 연한 적색(Drop)으로 표시되며, 우측 결과 배지(`Solid 1 / Shell 1 · Fill +402,124 mm³`)와 하단 3행 라이트 **Output Log**로 진행 상태를 한눈에 확인할 수 있습니다. 우측 고급 파라미터 패널은 기본 숨김이며 **[Parameters]** 버튼으로 토글합니다.
+상단 4단계 워크플로우 버튼(**Open STEP → 1. Analyze Parts → 2. Convert to Solid → Save Result**)은 파란색(Indigo)으로 강조되며 완료된 단계는 녹색 `✔`로 바뀌고, **Cancel** 버튼은 빨간색(Rose) 스타일로 표시됩니다. 부품 테이블에서 외관 부품은 유지(Keep), 숨은 내부 부품은 연한 적색(Drop)으로 표시되며, 우측 결과 배지(`Solid 1 / Shell 1 · Fill +402,124 mm³`)와 하단 3행 라이트 **Output Log**로 진행 상태를 한눈에 확인할 수 있습니다. 우측 고급 파라미터 패널은 기본 숨김이며 **[Parameters]** 버튼으로 토글하고, 바로 왼쪽의 **[Reset Parameters]** 버튼으로 언제든지 권장 Fine 기본값으로 복원(Batch Mode용 `config.json` 동기화 포함)할 수 있습니다.
 
 ### Batch Mode — 다중 파일 병렬 처리
 
@@ -48,7 +48,7 @@
 
 ![PCB Mode 화면: 다중 Altium PCB STEP + IDF 대기열과 토글형 우측 PCB Parameters 패널](docs/screenshots/gui_pcb_mode.png)
 
-Altium Designer에서 출력된 복잡한 PCB 어셈블리 경량화에 특화된 탭입니다. `.step` / `.stp` 파일을 추가하면 동일 폴더의 `.bdf`/`.ldf`(또는 `.brd`/`.pro`, `.emn`/`.emp`) IDF 파일을 자동 연결하며, **[Add IDF...]** 버튼(STEP 파일이 없어도 항상 활성화)으로 STEP 없이 IDF 파일만으로 PCB 모델을 생성하거나 STEP 행에 수동 연결할 수 있습니다. 우측 상단 **[Parameters]** 버튼(Single Mode와 동일한 토글 방식, 기본 숨김)을 열어 **Delete Board Holes < (mm)**, **Exclude Parts ≤ (mm)**, **Min Color Brightness** 값을 조정하고 `config.json`에 저장할 수 있습니다. **[RUN]** 실행 시 STEP 및 IDF 단독 항목을 병렬 처리해 원본 폴더에 `<파일명>_pcb_simplified.step`으로 저장하며, **완료된 행을 더블클릭**하면 외부 3D 뷰어로 즉시 열립니다.
+Altium Designer에서 출력된 복잡한 PCB 어셈블리 경량화에 특화된 탭입니다. `.step` / `.stp` 파일을 추가하면 동일 폴더의 `.bdf`/`.ldf`(또는 `.brd`/`.pro`, `.emn`/`.emp`) IDF 파일을 자동 연결하며, **[Add IDF...]** 버튼(STEP 파일이 없어도 항상 활성화)으로 STEP 없이 IDF 파일만으로 PCB 모델을 생성하거나 STEP 행에 수동 연결할 수 있습니다. 우측 상단 **[Parameters]** 버튼(Single Mode와 동일한 토글 방식, 기본 숨김)을 열어 **Delete Board Holes < (mm)**, **Exclude Parts ≤ (mm)**, **Min Color Brightness**, **Keep Simple ≤ (faces)** 값을 조정하고 `config.json`에 저장할 수 있으며, 왼쪽의 **[Reset Parameters]** 버튼으로 권장 기본값을 즉시 복원할 수 있습니다. **[RUN]** 실행 시 STEP 및 IDF 단독 항목을 병렬 처리해 원본 폴더에 `<파일명>_pcb_simplified.step`으로 저장하며, **완료된 행을 더블클릭**하면 외부 3D 뷰어로 즉시 열립니다.
 
 ---
 
@@ -62,15 +62,15 @@ Altium Designer에서 출력된 복잡한 PCB 어셈블리 경량화에 특화�
 
 ### 2. 멀티코어 2-Pass 외부 가시성 분석 (Intel Embree BVH)
 - **병렬 버킷 테셀레이션**: 부품을 로그 Deflection 버킷별 `TopoDS_Compound`로 묶어 OCCT 네이티브 C++ 병렬 메셔(`BRepMesh_IncrementalMesh` / `OSD_Parallel`)를 일괄 실행해 모든 CPU 코어를 활용하며, 생성된 메시는 이후 내부 코어 생성 단계에서도 재사용합니다.
-- **Pass 1 (외부→내부 다방향 Ray Casting)**: Fibonacci 구면 시점(기본 64시점)의 직교 광선 격자를 `ThreadPoolExecutor`(`nogil` Embree 쿼리)로 병렬 투사하고, Cauchy 적분 기하 면적 추정으로 삼각형 크기에 무관한 노출 비율을 계산합니다.
+- **Pass 1 (외부→내부 다방향 Ray Casting)**: Fibonacci 구면 시점(기본 Fine 프리셋 `162`시점 × `200×200`)의 직교 광선 격자를 `ThreadPoolExecutor`(`nogil` Embree 쿼리)로 병렬 투사하고, Cauchy 적분 기하 면적 추정으로 삼각형 크기에 무관한 노출 비율을 계산합니다. 넓은 외관 커넥터 창에 직접 노출된 대형 캐리어 부품(PCB 등)은 전체 면적 비율이 다소 낮더라도 강력한 직접 노출(`≥ 500` 히트 & `≥ 12 mm²`) 시 자동 보존합니다.
 - **Pass 2 (내부→외부 반구 역방향 검증)**: 경계 및 소형 부품 표면에서 외부로 반구 광선을 병렬 발사(결정적 샘플링 유지)해 소형 외부 볼트·커넥터·돌기가 오삭제되지 않도록 검증합니다.
 - **수동 조정 지원**: GUI 부품 테이블에서 검색·필터·정렬 및 더블클릭/`Space` 키로 언제든지 `Keep`(유지) ↔ `Drop`(삭제) 상태를 수동 변경할 수 있습니다.
 
 ### 3. 100% 외관 원본 보존 정밀 B-Rep 솔리드화 (삼각 복셀 왜곡 없음)
-- **외벽 안쪽 해석적 B-Rep 내부 코어**: 외피에서 안전 여백(`core_inset_mm`) 안쪽 영역에 멀티스레드 Embree 3축 점유 스윕과 26방향 하늘 가시성 보호(방열핀 골짜기·외부 홈 유출 방지)를 적용하고, 동일 단면 연속 슬랩 병합 및 보수적 동축 원통 병합으로 불필요한 내부 분할을 줄인 해석적 원통(`MakeCylinder`)·다각 프리즘(`MakePrism`) 코어를 생성합니다.
+- **외벽 안쪽 해석적 B-Rep 내부 코어**: 유지 부품별 독립 닫힌 솔리드 3D Embree 복셀화 및 좁은 목 차단(throat-pinching) 공동 분리(`core_bridge_gap_mm = 3.5 mm`, `core_inset_mm = 2.0 mm`)를 통해 축/원주 나사구멍과 중앙 중공축을 그대로 열린 상태로 유지하면서, 26방향 하늘 가시성 보호와 함께 해석적 솔리드 원통(`MakeCylinder`)·동축 중공 튜브·구멍 보존 다각 프리즘(`MakePrism`) 코어를 생성합니다.
 - **정밀 우선 Boolean Fuse**: `fuzzy=0.0` 병렬 다중 도구 결합을 우선 시도하고 부피 보존 검증을 수행해 SolidWorks·CATIA·NX의 미세 필렛과 탄젠트 엣지 손상을 방지하며, 폴백 시 공간 근접 기반 균형 이진 트리($O(N \log N)$) 병합을 사용합니다.
-- **밀폐 내부 공동(Closed Void Shell) 완전 제거**: 최종 후처리 단계에서 다중 쉘 내부 공동(`BRepClass3d.OuterShell_s` + `BRepBuilderAPI_MakeSolid`)뿐만 아니라 단일 쉘 내부에 숨어 있는 비연결 내부 공동 컴포넌트(고속 `Face→Edge` 인덱스 인접 그래프 BFS)까지 모두 소거하여, 단면 절단 시 속이 완전히 꽉 찬 솔리드를 보장합니다.
-- **이종 CAD 커널 SolidWorks(Parasolid) 및 OpenCASCADE CAD Assistant 호환성**: 엄격한 2-매니폴드 솔리드 위상과 Parasolid 정밀도(`>= 1e-5 mm`)를 보장하기 위해 Boolean 탄젠트 슬릿(`TopAbs_INTERNAL` 엣지) 자동 감지 및 초정밀 `5e-5`–`1e-4` fuzzy 재시도, 비매니폴드 제로-두께(4면 교차) 엣지 및 핀치 정점의 미세 해석적 비드(`r = 0.05 mm`) 힐링, 정밀도 미만 미세 엣지(`< 5e-5 mm`) 정리, 최단 엣지 길이의 절반 이하로 상한을 맞춘 STEP `UNCERTAINTY` 클램핑(`1e-5`–`1e-3`), `ShapeUpgrade_ShapeDivideClosed` 주기 곡면 분할, 공차 팽창 방지 가드가 적용된 `ShapeFix_FixSmallFace` 슬리버 정리, 무왜곡 곡선 엣지 분할, 자동 **내접 핀치 와이어 홀 분할**, 병렬 `BRepCheck_Analyzer` 검증을 수행하여 SolidWorks, eDrawings, FreeCAD, OpenCASCADE CAD Assistant(OCCT 7.x) 모두에서 깨짐 없이 단면 캡핑까지 정상 Solid Body로 열립니다.
+- **밀폐 내부 공동(Closed Void Shell) 완전 제거 및 경계 기반 아일랜드 검사**: 최종 후처리 단계에서 다중 쉘 내부 공동(`BRepClass3d.OuterShell_s` + `BRepBuilderAPI_MakeSolid`)과 단일 쉘 비연결 내부 공동(고속 `Face→Edge` BFS)을 모두 소거하며, 아일랜드 내부 포함 검사 시 무게중심뿐 아니라 경계 정점을 전수 확인해 리세스 커넥터가 삭제되지 않도록 보호합니다.
+- **이종 CAD 커널 SolidWorks(Parasolid) 및 OpenCASCADE CAD Assistant 호환성**: `TopAbs_INTERNAL` 탄젠트 슬릿 초정밀 재시도, 직선 비매니폴드 엣지의 6평면 용접 바 치유(곡선부 구·파이프 병행), SolidWorks 단면 절단용 특이 원추 꼭짓점 평면 절단, `UnifySameDomain`의 구면/토러스 경계 보호(`KeepShape`), `ShapeUpgrade_ShapeDivideClosed` 주기 곡면 분할, STEP `UNCERTAINTY` 클램핑(`1e-5`–`1e-3`), 3D 와이어 자기교차 스냅 및 외접 접선 첨점 용접, 0-면적 슬리버(`ShapeFix_FixSmallFace`)·2~4엣지 초박형 곡면 크레센트 분할, 단일 와이어 핀치 허리 분할, `BRepAlgoAPI_Defeaturing` 잔여 슬리버 제거, 곡률-폭 적응형 새지타 분할을 순차 수행하여 SolidWorks, eDrawings, FreeCAD, OpenCASCADE CAD Assistant(OCCT 7.x/8.x) 모두에서 단면 캡핑까지 정상 Solid Body로 열립니다.
 - **공차 분리 외관 부품 연결 및 동일 곡면 통합**: 멀티스레드 `cKDTree(workers=-1)` 탐색으로 미세 공차로 떠 있는 외관 부품(커넥터·볼트 등)을 숨겨진 내부 B-Rep 핀으로 연결하고 `ShapeUpgrade_UnifySameDomain`으로 동일 평면·곡면을 통합합니다.
 
 ### 4. Altium PCB STEP + IDF 단순화 엔진 (`PCB Mode`)
@@ -158,8 +158,8 @@ run_simple_3d_step.bat --help
 
 | CLI 옵션 | 기본값 | 설명 |
 | :--- | :---: | :--- |
-| `--views` | `64` | 가시성 분석 Fibonacci 구면 시점 수 (빠름: 26, 표준: 64, 정밀: 162) |
-| `--grid` | `160` | 시점당 직교 광선 격자 해상도 |
+| `--views` | `162` | 가시성 분석 Fibonacci 구면 시점 수 (빠름: 26, 표준: 64, 정밀: 162) |
+| `--grid` | `200` | 시점당 직교 광선 격자 해상도 |
 | `--min-visible` | `0.5` | 외부 부품 판정 최소 가시성 임계값 (`%`) |
 | `--bridge-gap` | `3.5` | 로터·커버 간극을 연결하는 내부 코어 브리지 범위 (`mm`) |
 | `--core-inset` | `2.0` | 외관 B-Rep 표면 보호 최소 안전 여백 (`mm`) |
@@ -186,7 +186,7 @@ GUI 상단의 탭으로 언제든 세 가지 모드를 전환할 수 있습니�
 **PCB Mode** — Altium Designer PCB STEP + IDF 다중 파일 병렬 경량화 대기열:
 
 - **[Add STEP Files...]** (`Ctrl+O`)로 여러 PCB `.step` / `.stp` 파일을 추가하면 같은 폴더의 동명 `.bdf` / `.ldf`(및 보조 `.brd`/`.pro`, `.emn`/`.emp`) IDF 파일이 자동 연결됩니다. **[Add IDF...]** 버튼으로 STEP 파일 없이 IDF 단독 모델을 추가하거나 STEP 행에 IDF를 연결할 수 있으며, 행 우클릭 메뉴로 수동 변경·해제도 가능합니다.
-- 우측 상단 **[Parameters]** 토글 버튼으로 **PCB Parameters** 패널을 열고 `Delete Board Holes < (mm)`, `Exclude Parts ≤ (mm)`, `Min Color Brightness`를 설정·저장할 수 있습니다.
+- 우측 상단 **[Parameters]** 토글 버튼으로 **PCB Parameters** 패널을 열고 `Delete Board Holes < (mm)`, `Exclude Parts ≤ (mm)`, `Min Color Brightness`, `Keep Simple ≤ (faces)`를 설정·저장하거나 **[Reset Parameters]**로 권장 기본값을 복원할 수 있습니다.
 - **[RUN]** (`F5`) 실행 시 병렬 처리 후 각 원본과 같은 폴더에 `<파일명>_pcb_simplified.step`으로 저장되며, 완료된 행을 더블클릭하면 외부 3D 뷰어로 열립니다.
 - 작업 중 다른 탭을 보고 있어도 탭 라벨에 실시간 진행률(`● Batch Mode (2/5)`, `● PCB Mode (1/2)`)이 표시됩니다.
 
@@ -232,9 +232,11 @@ GUI 상단의 탭으로 언제든 세 가지 모드를 전환할 수 있습니�
   "batch_workers": 0,
   "pcb_simplify_leads": true,
   "pcb_detect_cylinders": true,
+  "pcb_detect_hex_posts": true,
   "pcb_cylinder_circularity_min": 0.8,
   "pcb_remove_text_features": true,
   "pcb_small_part_box_mm": 4.0,
+  "pcb_preserve_simple_max_faces": 55,
   "pcb_preserve_colors": true,
   "pcb_use_idf_supplement": true,
   "pcb_keep_board_holes": true,

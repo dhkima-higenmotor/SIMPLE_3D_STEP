@@ -29,9 +29,9 @@ class AppConfig:
     ui_font_family: str = ""
     ui_font_size: int = 9
 
-    # Default visibility analysis parameters
-    num_views: int = 64
-    grid_resolution: int = 160
+    # Default visibility analysis parameters (Fine preset: high exterior recall)
+    num_views: int = 162
+    grid_resolution: int = 200
     min_visible_ratio_pct: float = 0.5
     enable_pass2_verify: bool = True
 

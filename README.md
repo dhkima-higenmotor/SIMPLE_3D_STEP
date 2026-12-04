@@ -36,7 +36,7 @@ The application runs as a high-density single window (`1020×680` default, autom
 
 ![Single Mode GUI: completed part analysis and exact B-Rep solidification](docs/screenshots/gui_single_mode.png)
 
-Primary workflow buttons (**Open STEP → 1. Analyze Parts → 2. Convert to Solid → Save Result**) are emphasized in Indigo blue and turn green `✔` as each step completes, while **Cancel** actions use a red danger style. External parts are kept and hidden internal parts are highlighted in soft rose (`Drop`) in the parts table, the result badge reports the final single-solid validation (`Solid 1 / Shell 1 · Fill +402,124 mm³`), and a compact 3-line light **Output Log** tracks progress at the bottom. The advanced parameter drawer on the right is hidden by default and toggled via **[Parameters]**.
+Primary workflow buttons (**Open STEP → 1. Analyze Parts → 2. Convert to Solid → Save Result**) are emphasized in Indigo blue and turn green `✔` as each step completes, while **Cancel** actions use a red danger style. External parts are kept and hidden internal parts are highlighted in soft rose (`Drop`) in the parts table, the result badge reports the final single-solid validation (`Solid 1 / Shell 1 · Fill +402,124 mm³`), and a compact 3-line light **Output Log** tracks progress at the bottom. The advanced parameter drawer on the right is hidden by default, toggled via **[Parameters]**, and can be reset to the recommended Fine defaults at any time via **[Reset Parameters]** (directly to the left of **[Parameters]**, also syncing `config.json` for Batch Mode).
 
 ### Batch Mode — Parallel Multi-File Queue
 
@@ -48,7 +48,7 @@ Every queued file shows its status (`Pending` / `Running` / `Done` / `Failed` / 
 
 ![PCB Mode GUI: multi-file Altium PCB STEP + IDF queue with collapsible PCB Parameters drawer](docs/screenshots/gui_pcb_mode.png)
 
-Designed specifically for complex PCB assemblies exported from Altium Designer. Adding `.step` / `.stp` files automatically detects matching `.bdf`/`.ldf` (or `.brd`/`.pro`, `.emn`/`.emp`) IDF files in the same folder, or you can use **[Add IDF...]** (always enabled, even with no STEP file registered) to add standalone IDF-only PCB jobs or manually attach IDF pairs to a STEP row. Toggle **[Parameters]** (top-right, hidden by default just like Single Mode) to adjust **Delete Board Holes < (mm)**, **Exclude Parts ≤ (mm)**, and **Min Color Brightness**, and save them to `config.json`. Pressing **[RUN]** processes the queued PCB STEP and/or IDF-only files in parallel, writing `<name>_pcb_simplified.step` next to each source file; **double-click a completed row** to open it in your 3D viewer.
+Designed specifically for complex PCB assemblies exported from Altium Designer. Adding `.step` / `.stp` files automatically detects matching `.bdf`/`.ldf` (or `.brd`/`.pro`, `.emn`/`.emp`) IDF files in the same folder, or you can use **[Add IDF...]** (always enabled, even with no STEP file registered) to add standalone IDF-only PCB jobs or manually attach IDF pairs to a STEP row. Toggle **[Parameters]** (top-right, hidden by default just like Single Mode) to adjust **Delete Board Holes < (mm)**, **Exclude Parts ≤ (mm)**, **Min Color Brightness**, and **Keep Simple ≤ (faces)**, and save them to `config.json`, or click **[Reset Parameters]** (to its left) to restore recommended defaults. Pressing **[RUN]** processes the queued PCB STEP and/or IDF-only files in parallel, writing `<name>_pcb_simplified.step` next to each source file; **double-click a completed row** to open it in your 3D viewer.
 
 ---
 
@@ -62,15 +62,15 @@ Designed specifically for complex PCB assemblies exported from Altium Designer. 
 
 ### 2. Multi-Core 2-Pass Exterior Visibility Analysis (Intel Embree BVH)
 - **Parallel Bucketed Tessellation**: Groups parts into logarithmic deflection buckets and invokes OCCT's native C++ parallel mesher (`BRepMesh_IncrementalMesh` / `OSD_Parallel`) per compound bucket so all CPU cores mesh faces simultaneously, while reusing the resulting mesh downstream during interior core generation.
-- **Pass 1 (Outside-In Multi-View Ray Casting)**: Casts orthographic ray grids from Fibonacci sphere viewpoints (default 64 views) concurrently across a `ThreadPoolExecutor` (`nogil` Embree queries) and uses Cauchy integral area estimation to compute triangle-size-independent exposure ratios.
+- **Pass 1 (Outside-In Multi-View Ray Casting)**: Casts orthographic ray grids from Fibonacci sphere viewpoints (default `162` views × `200×200` Fine preset) concurrently across a `ThreadPoolExecutor` (`nogil` Embree queries), uses Cauchy integral area estimation to compute triangle-size-independent exposure ratios, and rescues large exterior-facing carrier parts (such as connector-bay PCBs) that exhibit strong direct Pass-1 exposure (`≥ 500` hits & `≥ 12 mm²`) even when hidden interior area lowers their overall area ratio.
 - **Pass 2 (Inside-Out Hemisphere Verification)**: Fires outward hemisphere rays from borderline and small parts in parallel (preserving exact deterministic sampling) so small exterior bolts, connectors, or protrusions are not mistakenly dropped.
 - **Manual Override Support**: Search, filter, sort, and double-click or press `Space` in the GUI Parts Table to toggle `Keep` / `Drop` status at any time.
 
 ### 3. 100% Exterior-Preserving Exact B-Rep Solidification (No Voxelized Surfaces)
-- **Inward Analytic B-Rep Internal Core**: Generates exact analytic cylinders (`MakeCylinder`) and polygonal prisms (`MakePrism`) strictly inside the outer wall safety inset (`core_inset_mm`), using multi-threaded Embree 3-axis occupancy sweeps and 26-direction sky-visibility carving (preventing leakage into cooling fin valleys or external grooves), plus adaptive constant-cross-section slab merging and conservative coaxial cylinder coalescing to minimize internal primitive count.
+- **Inward Analytic B-Rep Internal Core**: Performs independent per-part closed-solid 3D Embree voxelization and throat-pinching cavity separation (`core_bridge_gap_mm = 3.5 mm`, `core_inset_mm = 2.0 mm`) so tapped axial/radial screw holes and central hollow shafts remain strictly open, generating exact solid cylinders (`MakeCylinder`), coaxial annular hollow tubes, and hole-preserving polygonal prisms (`MakePrism`) carved cleanly with 26-direction sky visibility.
 - **Precision-First Boolean Fuse**: Attempts exact `fuzzy=0.0` parallel multi-tool Boolean union first with volume-preservation checks to protect fine fillets and tangent edges created in SolidWorks, CATIA, or NX, falling back to a spatial-proximity balanced binary-tree fuse ($O(N \log N)$) when exact batch fusion encounters tangent contacts.
-- **Complete Closed Internal Void-Shell Purge**: Strips both multi-shell internal cavities (`BRepClass3d.OuterShell_s` + `BRepBuilderAPI_MakeSolid`) and hidden single-shell disconnected cavity components (fast `Face→Edge` indexed adjacency BFS) in a mandatory final post-processing stage, guaranteeing a 100% solid interior with zero hollow pockets when sliced with a clipping plane.
-- **Cross-Kernel SolidWorks (Parasolid) & OpenCASCADE CAD Assistant Compatibility**: Enforces strict 2-manifold solid topology and Parasolid precision (`>= 1e-5 mm`) by automatically resolving `TopAbs_INTERNAL` Boolean tangency slits (targeted ultra-tight `5e-5`–`1e-4` fuzzy retry), healing non-manifold zero-thickness edges and pinched vertices with microscopic analytic beads (`r = 0.05 mm`), collapsing sub-precision micro-edges (`< 5e-5 mm`), capping STEP `UNCERTAINTY` below half the shortest edge length (`1e-5`–`1e-3`), splitting periodic surfaces (`ShapeUpgrade_ShapeDivideClosed`), applying tolerance-guarded sliver cleanup (`ShapeFix_FixSmallFace`), zero-distortion curved-edge splitting, automatic **tangent pinch-wire hole splitting**, and parallel `BRepCheck_Analyzer` validation so SolidWorks, eDrawings, FreeCAD, and OpenCASCADE CAD Assistant (OCCT 7.x) all import and cap the result cleanly as a Solid Body.
+- **Complete Closed Internal Void-Shell Purge & Boundary-Aware Island Pruning**: Strips both multi-shell internal cavities (`BRepClass3d.OuterShell_s` + `BRepBuilderAPI_MakeSolid`) and hidden single-shell disconnected cavity components (fast `Face→Edge` indexed adjacency BFS) in a mandatory final post-processing stage, while inspecting boundary vertices (not only centroids) before pruning enclosed islands so recessed connector bodies remain intact.
+- **Cross-Kernel SolidWorks (Parasolid) & OpenCASCADE CAD Assistant Compatibility**: Enforces strict 2-manifold solid topology and Parasolid precision (`>= 1e-5 mm`) via: `TopAbs_INTERNAL` tangency-slit fuzzy retry, straight non-manifold edge healing with 6-plane local weld bars (plus microscopic spheres/pipes for curved seams), singular cone-apex truncation for clean SolidWorks cross-sectioning, sphere/torus boundary protection in `ShapeUpgrade_UnifySameDomain`, sub-precision edge collapse, `ShapeUpgrade_ShapeDivideClosed` periodic surface splitting, tight STEP `UNCERTAINTY` clamping (`1e-5`–`1e-3`), 3D wire self-intersection snapping & overlapping tangent-cusp welding, proactive micro-sliver (`< 1e-4 mm²`) & 2–4 edge high-aspect curved-crescent splitting, single-wire narrow-waist pinch splitting, exact `BRepAlgoAPI_Defeaturing` of residual tiny unmeshed slivers, and adaptive curvature-width sagitta subdivision — so SolidWorks, eDrawings, FreeCAD, and OpenCASCADE CAD Assistant (OCCT 7.x/8.x) all import and cap the result cleanly as a Solid Body.
 - **Floating Exterior Part Bridging & Same-Domain Unification**: Connects tolerance-gapped exterior parts (connectors, fasteners) via hidden internal B-Rep pins found with multi-threaded `cKDTree(workers=-1)` queries and merges coplanar/co-surface faces with `ShapeUpgrade_UnifySameDomain`.
 
 ### 4. Altium PCB STEP + IDF Simplification Engine (`PCB Mode`)
@@ -158,8 +158,8 @@ run_simple_3d_step.bat --help
 
 | CLI Option | Default | Description |
 | :--- | :---: | :--- |
-| `--views` | `64` | Number of Fibonacci sphere viewpoints (Fast: 26, Standard: 64, Fine: 162) |
-| `--grid` | `160` | Orthographic ray grid resolution per viewpoint |
+| `--views` | `162` | Number of Fibonacci sphere viewpoints (Fast: 26, Standard: 64, Fine: 162) |
+| `--grid` | `200` | Orthographic ray grid resolution per viewpoint |
 | `--min-visible` | `0.5` | Minimum visibility threshold to classify a part as exterior (`%`) |
 | `--bridge-gap` | `3.5` | Internal core bridging gap across rotor/cover clearances (`mm`) |
 | `--core-inset` | `2.0` | Minimum inward safety inset protecting exterior B-Rep surfaces (`mm`) |
@@ -186,7 +186,7 @@ The GUI has three tabs, switchable at any time from the top of the window (see t
 **PCB Mode** — a multi-file parallel queue tailored for Altium Designer PCB STEP + IDF files:
 
 - **[Add STEP Files...]** (`Ctrl+O`) queues multiple PCB `.step` / `.stp` files and automatically links sibling `.bdf` / `.ldf` (plus `.brd`/`.pro`, `.emn`/`.emp`) IDF files when present. Use **[Add IDF...]** to queue standalone IDF-only PCB models (without a STEP file) or attach IDF files to an unlinked STEP row, or right-click a row to attach/change/clear IDF files manually.
-- Toggle **[Parameters]** (top-right) to show or hide the right-hand **PCB Parameters** panel (`Delete Board Holes < (mm)`, `Exclude Parts ≤ (mm)`, `Min Color Brightness`, and **Save to config.json**).
+- Toggle **[Parameters]** (top-right) to show or hide the right-hand **PCB Parameters** panel (`Delete Board Holes < (mm)`, `Exclude Parts ≤ (mm)`, `Min Color Brightness`, `Keep Simple ≤ (faces)`, and **Save to config.json**), or use **[Reset Parameters]** to restore recommended defaults.
 - Press **[RUN]** (`F5`) to process the selected rows (or all queued files) in parallel; each output is saved next to its source as `<name>_pcb_simplified.step`. Double-click a completed row to open it in the configured external 3D viewer.
 - Tab labels show live progress (`● Batch Mode (2/5)`, `● PCB Mode (1/2)`) even while working in another tab; each mode uses its own independent background CAD worker pool.
 
@@ -232,9 +232,11 @@ Configure your preferred external 3D viewer and GUI font (`ui_font_family`, `ui_
   "batch_workers": 0,
   "pcb_simplify_leads": true,
   "pcb_detect_cylinders": true,
+  "pcb_detect_hex_posts": true,
   "pcb_cylinder_circularity_min": 0.8,
   "pcb_remove_text_features": true,
   "pcb_small_part_box_mm": 4.0,
+  "pcb_preserve_simple_max_faces": 55,
   "pcb_preserve_colors": true,
   "pcb_use_idf_supplement": true,
   "pcb_keep_board_holes": true,

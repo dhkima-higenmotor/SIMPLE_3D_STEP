@@ -335,19 +335,24 @@ exact RNG determinism across any thread count.
 
 ### 3.6 Classification rule
 
-The visibility score merges both passes:
+The visibility score merges both passes, and large carrier parts directly exposed through open exterior cutouts are additionally rescued:
 
 ```math
 v_i = \max\!\left(\rho_i,\ e_i\right),
 \qquad
+E_{\text{direct}}(i) = \Bigl(H_i \ge 500 \ \wedge\ A_i\,\rho_i \ge 12.0\text{ mm}^2 \ \wedge\ \rho_i \ge 0.2\,\tau\Bigr),
+```
+
+```math
 \text{status}(i)=
 \begin{cases}
-\text{External (keep)} & v_i \ge \tau \ \text{and}\ V_i \ge V_{\min},\\[2pt]
+\text{External (keep)} & \bigl(v_i \ge \tau \ \vee\ E_{\text{direct}}(i)\bigr) \ \text{and}\ V_i \ge V_{\min},\\[2pt]
 \text{Internal (drop)} & \text{otherwise}.
 \end{cases}
 ```
 
 - $\tau$ = `min_visible_ratio_pct / 100` (default $0.005$ = 0.5 %).
+- $E_{\text{direct}}(i)$ protects large carrier PCBs whose exposed connector bays receive dense outside-in rays while their buried interior area lowers $\rho_i$ slightly below $\tau$ (truly internal gears/bearings behind narrow slits have far fewer direct hits and smaller exposed area).
 - $V_{\min}$ (`min_part_volume_mm3`) is an optional volume floor, disabled by default.
 - A user override $u_i$ (Keep/Drop toggled in the parts table) always wins:
   classification updates `auto_status` but never touches `keep` when `user_overridden`
@@ -401,8 +406,8 @@ feature is off by default because it deliberately changes exterior geometry.
 ### 4.3 Analytic interior core
 
 This is the only step that "adds material". It works on a padded voxel grid and converts
-its result into **analytic** primitives (cylinders, planar prisms), never into voxel
-facets.
+its result into **analytic** primitives (solid cylinders, coaxial annular hollow tubes, and
+hole-preserving planar prisms), never into voxel facets.
 
 **Grid.** With longest extent $L_{\max}=D$ and resolution $R$ (`core_grid_resolution`,
 default 120, clamped to $[64,180]$):
@@ -415,64 +420,56 @@ h = \frac{L_{\max}}{R},\qquad
 
 where $g$ = `core_bridge_gap_mm`.
 
-**Occupancy.** The kept-part triangle mesh is extracted directly from the cached
-`TessellatedAssembly` (`build_subset_trimesh`, falling back to parallel bucketed meshing if
-called standalone). After pre-warming the Embree BVH and trimesh face caches on the main
-thread, three axis-aligned Embree sweeps (rays along X, Y, Z, split into tiles of 4,096
-rays and run across a `ThreadPoolExecutor`) mark every voxel that contains a surface
-intersection (`multiple_hits=True`):
+**Exact 3D solid voxelization.** Rather than thickening surfaces on the merged mesh (which
+conflates solid housing walls with air cavities and artificially seals narrow screw holes or
+bearing clearances), each kept closed part is voxelized independently (`_voxelize_kept_solids`)
+into its own tight bounding-box subgrid via 3-axis Embree ray parity (`multiple_hits=True`
+with tiny sub-voxel irrational offsets to avoid seam grazing) across a `ThreadPoolExecutor`.
+A voxel is marked solid $S[i,j,k]=1$ if at least 2 of the 3 axis parity sweeps place it
+inside any kept part (falling back to surface hits only for ultra-thin sheet parts). Air is
+simply $A = \neg S$.
+
+**Throat-pinching cavity separation.** Blind/tapped screw holes (axial or circumferential),
+exterior shaft recesses, and central hollow shafts all stay strictly in exterior air because
+their local clearance radius is bounded or directly open to the outside. Let
+$D_A = \mathrm{EDT}(A)\cdot h$ be the Euclidean distance (mm) from each air voxel to the
+nearest solid wall. When $g/h \ge 0.75$:
 
 ```math
-O[i,j,k] = \mathbf{1}\!\left[\text{some ray hit voxel }(i,j,k)\right].
-```
-
-**Sealed interior.** Air is $\neg O$; the outside component is the connected component
-containing the padded corner voxel. Then
-
-```math
-\text{inside}_0 = \left\{\,x \in \neg O \;:\; \text{label}(x)\neq \text{label}(\mathbf{0})\,\right\}.
-```
-
-Only regions *not reachable from outside* count as enclosed cavity. An open through-hole
-or a slot therefore lets air connect to the border and is **not** filled — this is why the
-exterior is preserved even with open windows and bores.
-
-**Gap bridging (morphological closing).** Neighboring parts are often separated by
-running clearances (rotor/cover gaps, bearing fits) of a few tenths of a millimetre. With
-$r_c = g/h$:
-
-```math
-D_O=\mathrm{EDT}(\neg O),\quad
-O_r = \left\{D_O \le r_c\right\},\quad
-\text{filled} = \left\{\,x \in \neg O_r : \text{label}(x)\neq \text{label}(\mathbf{0})\,\right\},
-```
-
-```math
-E = \left\{\,x : \mathrm{EDT}(\text{filled})(x) > r_c\,\right\}\ \cup\ O,
+O_{\text{open}} = \left\{\,x \in A \;:\; D_A(x) > g\,\right\},
 \qquad
-\text{inside} = \left\{\,x \in \neg E : \text{label}(x)\neq \text{label}(\mathbf{0})\,\right\}.
+C_{\text{seed}} = \left\{\,x \in O_{\text{open}} \;:\; \text{label}(x) \neq \text{label}(\mathbf{0})\,\right\},
 ```
-
-Dilation followed by erosion closes gaps up to roughly $2r_c$ in voxel units while
-preserving the outer boundary. The closing is only applied when $r_c \ge 0.75$ voxels
-(≈0.75 grid pitches); below that the raw sealed interior $\text{inside}_0$ is used unchanged, so
-a tiny bridge-gap setting can never distort the cavity. The result is a sealed *envelope*
-whose enclosed air is the cavity volume between parts.
-
-**Strict inward safety inset.** With $D_E=\mathrm{EDT}(E)$ in millimetres:
 
 ```math
-C_{\text{safe}} = \left\{\,x \in \text{inside} \;:\; D_E(x) \ge \max\!\left(\texttt{core\_inset\_mm},\ 1.6\,h\right)\right\}.
+C_{\text{base}} = \left\{\,x \in A \;:\; \mathrm{EDT}(\neg C_{\text{seed}})(x)\cdot h \le g + h\,\right\},
 ```
 
-The inset is what guarantees that no core voxel can touch an exterior wall, a cooling fin
-valley, or a recessed pocket: by construction every kept voxel is at least `inset` away
-from any envelope boundary.
+where the $+h$ term compensates discrete grid quantization of $D_A > g$ so no 1-voxel gaps
+remain against internal cavity walls. Treating $S \cup C_{\text{base}}$ as a blocker and
+flood-filling $\neg(S \cup C_{\text{base}})$ from the padded corner $\mathbf{0}$ yields the
+exact exterior air $A_{\text{ext}}$ (outside space, all axial and radial screw holes,
+external bearing/shaft recesses, and through-bores/hollow shafts) and true internal cavity
+air $A_{\text{cav}} = A \setminus A_{\text{ext}}$.
 
-**26-direction sky-visibility carving.** Voxels that are inside the envelope but were
-*not* strictly sealed in the raw occupancy grid are suspicious: they may sit in an open
-external recess that only the bridged envelope closed. Each such voxel casts the 26
-lattice directions (6 face + 12 edge + 8 corner normals)
+**Safe core & controlled solid-wall weld.** Let $D_{\text{ext}} = \mathrm{EDT}(\neg A_{\text{ext}})\cdot h$
+and $D_{\text{cav}} = \mathrm{EDT}(\neg A_{\text{cav}})\cdot h$. To fuse cleanly into
+internal walls without ever breaching an exterior surface, screw hole, or hollow shaft bore,
+the safe core combines cavity voxels (inset from wide open exterior air $A_{\text{open}}$ by
+$\max(\texttt{core\_inset\_mm}, 1.5h)$ and clear of narrow exterior throats by $0.6h$) with a
+guarded solid-wall weld rim:
+
+```math
+C_{\text{weld}} = \left\{\,x \in S \;:\; D_{\text{cav}}(x) \le \max(1.2, 2.0h)\ \land\ D_{\text{ext}}(x) \ge \min(\texttt{core\_inset\_mm}, \max(1.25, 1.6h))\,\right\},
+```
+
+```math
+C_{\text{safe}} = C_{\text{cav,safe}} \cup C_{\text{weld}}.
+```
+
+**26-direction sky-visibility carving.** Any air voxel in $C_{\text{safe}}$ that was *not*
+strictly sealed in raw $A = \neg S$ casts the 26 lattice directions (6 face + 12 edge + 8
+corner normals)
 
 ```math
 \mathcal{D}_{26} = \left\{\frac{(d_x,d_y,d_z)}{\left\|(d_x,d_y,d_z)\right\|} \;:\; d_{x,y,z}\in\{-1,0,1\},\ (d_x,d_y,d_z)\neq\mathbf{0}\right\}.
@@ -488,56 +485,46 @@ x \text{ is carved if } \varsigma(x)\ge 0.15 .
 ```
 
 Carved voxels are dilated by one voxel as a safety margin. Candidate voxels are evaluated
-in 4,000-voxel chunks across the same `ThreadPoolExecutor` (`intersects_any`). The 15 %
-threshold tolerates narrow slits and draft angles while still catching anything with a
-wide-open line of sight to the outside (heatsink fin gaps, counterbores, cable channels).
+in 4,000-voxel chunks across the same `ThreadPoolExecutor` (`intersects_any`), catching wide
+open windows and cooling-fin valleys even when `core_bridge_gap_mm` is set large.
 
-**Slicing axis.** For each axis, up to 12 cross-sections $C$ are scored by circularity
+**Slicing axis.** For each axis, up to 12 hole-filled cross-sections $C$ are scored by circularity
 
 ```math
 \kappa(C)=\frac{\pi\,r_{\max}^2}{|C|},
 \qquad r_{\max}=\max\mathrm{EDT}(C),
 ```
 
-and the axis with the largest mean $\kappa$ is used as the extrusion direction. Choosing
-the axis that produces the roundest cross-sections maximizes the number of analytic
-cylinders (cheap, smooth) and minimizes polygon approximation error.
+and the axis with the largest mean $\kappa$ is used as the extrusion direction.
 
-**Analytic primitive extraction.** Starting from a base slab thickness of
-$w=\max(2,\mathrm{round}(3/h))$ voxels (≈3 mm), each slab is **greedily extended**
-along the slice axis while the cumulative cross-section remains constant:
-
-```math
-\frac{\left|\,\bigcap_{j=w_0}^{w_{\text{end}}+1} C_{\text{safe}}[:,:,j]\,\right|}
-     {\left|\,\bigcup_{j=w_0}^{w_{\text{end}}+1} C_{\text{safe}}[:,:,j]\,\right|}
-\;\ge\; 0.94 ,
-```
-
-with an overlap $\max(0.25,0.45h)$ between consecutive slabs to avoid seams. Within slab
-$k$ the cross-section is always the **intersection** of all voxel slices in the slab,
+**Analytic primitive extraction (preserving 2D holes & hollow shafts).** Starting from a base
+slab thickness of $w=\max(2,\mathrm{round}(3/h))$ voxels (≈3 mm), each slab is **greedily
+extended** along the slice axis while both the cumulative cross-section stays constant
+($\mathrm{IoU} \ge 0.94$) and any interior hole footprint does not expand by more than 15 %
+(preventing a narrow axial shaft clearance from eroding the adjacent shaft-wall weld):
 
 ```math
 C_k = \bigcap_{j\in\text{slab}} C_{\text{safe}}[:,:,j],
 ```
 
-so strict containment inside $C_{\text{safe}}$ is guaranteed even where the cavity tapers,
-while long uniform bores and rectangular housings collapse into single tall primitives
-rather than dozens of 3 mm slices. Holes are filled, connected components smaller than
-20 mm² are dropped, and each component becomes either
+with an overlap $\max(0.25,0.45h)$ between consecutive slabs. Crucially, **2D holes inside
+$C_k$ are NEVER filled** — connected components smaller than 20 mm² are dropped, and each
+remaining component becomes one of three exact analytic B-Rep primitives:
 
-- a **cylinder** if its inscribed radius $r^{\ast}=h\max\mathrm{EDT}$ satisfies
-  $r^{\ast}\ge 2.5$ mm and $\pi r^{\ast 2}/|C_k|\ge 0.84$, with radius $\max(r^{\ast}-0.1,0.5)$ mm;
-  adjacent coaxial cylinders (center shift $\Delta c \le 0.25$ mm, $|\Delta r| \le 0.35$
-  mm) are further coalesced into one cylinder with conservative radius
-  $r_{\text{merged}} = \min(r_1, r_2) - \tfrac{1}{2}\Delta c$ so the merged body stays
-  strictly contained inside both original cylinders; or
-- a **polygonal prism** built from the largest contour, simplified with
-  `approximate_polygon` at tolerance $\max(0.75, 0.55/h)$ **contour pixels**, extruded
-  along the slice axis.
+- a **solid cylinder** (when hole-free, circularity $\ge 0.84$, and centroid-inscribed radius
+  $r^{\ast}\ge 2.5$ mm), coalesced coaxially with conservative radius
+  $r_{\text{merged}} = \min(r_1, r_2) - \tfrac{1}{2}\Delta c$;
+- a **coaxial annular hollow tube** (`BRepBuilderAPI_MakeFace` with reversed inner circular
+  wire + `BRepPrimAPI_MakePrism`) when the outer silhouette is circular ($\ge 0.84$) and all
+  interior holes inside $r_{\text{out}}$ are strictly enclosed by a concentric inner bore
+  radius $r_{\text{in}}$ with wall thickness $r_{\text{out}} - r_{\text{in}} \ge 1.5$ mm and
+  annular coverage $\ge 0.78$, preserving central hollow shafts completely open while
+  welding solidly around them; or
+- a **hole-preserving polygonal prism** built from the eroded component's outer CCW contour
+  plus every interior hole's CW contour (`approximate_polygon`), extruded along the slice axis.
 
-Both are exact analytic B-Rep primitives (`BRepPrimAPI_MakeCylinder`,
-`BRepBuilderAPI_MakeFace` + `BRepPrimAPI_MakePrism`), so the exported STEP contains only
-planes and cylinders in the filled region — no triangulated “voxel look”.
+All three are pure exact analytic B-Rep primitives (planes and cylinders only) — zero voxel
+facets ever reach the exported STEP.
 
 ### 4.4 Precision-first Boolean fuse
 
@@ -638,8 +625,7 @@ nesting; a physically impossible loss of material is still rejected.
 If the fuse leaves more than one solid, nearby islands are connected with **hidden internal
 pins** rather than deleted. With the main body $M$ (largest volume) and island $I$:
 
-**Step 1 — Containment check.** Skip if $I$ lies strictly inside $M$: bounding boxes nested
-**and** `BRepClass3d_SolidClassifier(M, centroid(I)) == TopAbs_IN`.
+**Step 1 — Containment check.** Skip if $I$ lies strictly inside $M$ (`_is_solid_inside`): bounding boxes are nested, the centroid classifies `TopAbs_IN`, **and** X/Y/Z extreme vertices plus up to 64 uniformly sampled boundary vertices of $I$ all classify `TopAbs_IN`/`TopAbs_ON`. If any sampled vertex is `TopAbs_OUT` (for example, an `XT60` power connector protruding from an internal carrier PCB into an open bay), the island is treated as exterior and preserved.
 
 **Step 2 — Closest surface pair.** Compute the closest vertex pair between tessellated
 surfaces (main body and islands batch-meshed together at 0.25 mm via
@@ -674,14 +660,20 @@ they are invisible in exterior views and on section cuts outside the joint regio
 
 `ShapeUpgrade_UnifySameDomain(shape, unifyEdges=True, unifyFaces=True,
 concatBSplines=False)` merges coplanar/co-cylindrical faces and their shared edges
-(typically collapsing Boolean fragmentation into the original modelling faces). Because
-unification can, in pathological cases, re-open seams, the result is accepted only if
+(typically collapsing Boolean fragmentation into the original modelling faces). To prevent
+multi-patch doubly-curved surfaces (`GeomAbs_Sphere` such as bearing balls and
+`GeomAbs_Torus` such as bearing race grooves) from collapsing into 360°-periodic closed
+surfaces whose poles/seams invert into broken open surfaces upon 3D-curve-only STEP
+export, all boundary edges of sphere and torus faces are registered via `KeepShape`.
+Because unification can still, in pathological cases, re-open seams, the result is
+accepted only if
 
 ```math
 \text{solids}'=\text{solids},\qquad
 \text{shells}'\le\text{shells},\qquad
 \text{watertight}'=\text{true},\qquad
-\frac{|V'-V|}{V}<0.01 .
+\frac{|V'-V|}{V}<0.01,\qquad
+\frac{|A'-A|}{A}<0.02 .
 ```
 
 Otherwise the pre-unification shape is kept.
@@ -697,14 +689,16 @@ The final shape must survive a round trip through both **Parasolid (SolidWorks)*
 
 Each defect class is treated explicitly under strict volume, validity, and tolerance guards.
 
-### 5.1 Strict 2-manifold healing and Parasolid edge precision
+### 5.1 Strict 2-manifold healing, cone-apex truncation, and Parasolid precision
 
 1. **Boolean internal-slit & sub-precision guard (`_batch_fuse_safe`, `_fuse_two_safe`).**
    After exact $\text{fuzzy}=0$ fusion succeeds, an $O(N)$ outer-shell audit inspects `TopAbs_INTERNAL` edges and sub-Parasolid edges ($L < 10^{-5}\text{ mm}$). Only when such defects appear (typically from nanometer-scale NURBS-to-cylinder tangency overlaps or mating noise) does the fuse retry at ultra-tight $\text{fuzzy} = 5\times 10^{-5}\text{ mm}$ or $10^{-4}\text{ mm}$, upgrading only if `BRepCheck` validity is preserved and the defect tuple strictly decreases.
 2. **Non-manifold edge & vertex healing (`_heal_non_manifold_topology`).**
-   Before periodic splitting, an $O(N)$ topology pass locates every non-degenerated edge with $>2$ incident faces and every pinched vertex whose incident faces partition into $>1$ edge-connected fan. Each zero-thickness contact is bridged by fusing a microscopic analytic capsule/pipe or sphere ($r = 0.05\text{ mm}$, escalating once to $0.10\text{ mm}$ only for stubborn grazing angles), followed by void-shell purging and outward orientation. Volume change is negligible ($<0.01\%$) while the boundary becomes strictly 2-manifold.
-3. **Sub-Parasolid edge collapse (`_collapse_sub_precision_edges`).**
-   After 3D-curve STEP normalization, any remaining non-degenerated edge shorter than $5\times 10^{-5}\text{ mm}$ (5× Parasolid's $10^{-5}\text{ mm}$ resolution) is collapsed via `ShapeFix_Wireframe.FixSmallEdges()` (`precision=5e-5`, `maxTolerance=1e-4`), guarded so maximum edge tolerance never bloats.
+   Before periodic splitting, an $O(N)$ topology pass locates every non-degenerated edge with $>2$ incident faces and every pinched vertex whose incident faces partition into $>1$ edge-connected fan. Straight `GeomAbs_Line` non-manifold edges are bridged with radial-aligned 6-plane rectangular weld bars (eliminating curved sphere-cylinder tangency tolerance bloat), while curved non-manifold edges use microscopic analytic pipes/spheres and pinched vertices use local-frame weld blocks. When $>6$ entities exist, a fast relaxed batch weld runs before any per-entity fallback, followed by void-shell purging and outward orientation. Volume change is negligible ($<0.01\%$) while the boundary becomes strictly 2-manifold.
+3. **Singular cone-apex truncation (`_truncate_degenerate_cone_apexes`).**
+   Center drill tips and countersink apexes end at zero-radius degenerate cone vertices (`GeomAbs_Cone` with `BRep_Tool.Degenerated_s`), which can cause planar section cuts passing through the cone axis in SolidWorks/Parasolid to fail. Each singular cone tip is trimmed cleanly by cutting a tiny frustum cap (typically $\approx 0.15\text{ mm}$ apex height) into a flat planar cap while preserving solid validity and sectionability across `X=0`/`Y=0`.
+4. **Sub-Parasolid edge collapse & 3D wire self-intersection / cusp healing.**
+   After periodic splitting and 3D-curve STEP normalization, any remaining non-degenerated edge shorter than $5\times 10^{-5}\text{ mm}$ (then $10^{-3}\text{ mm}$ under strict tolerance guards) is collapsed via `ShapeFix_Wireframe.FixSmallEdges()` (`_collapse_sub_precision_edges`). Next, `_heal_self_intersecting_wires` detects adjacent edges whose 2D pcurves cross near a tolerant vertex (`Geom2dAPI_InterCurveCurve`) and snaps the shared 3D vertex directly onto the non-zero secondary crossing point; `_heal_overlapping_tangent_cusps` then fuses microscopic `0.05 mm` world blocks over any remaining sub-micron externally tangent overlapping fillet cusps (`NbSegments() > 0` on `BRepCheck`-invalid faces).
 
 ### 5.2 Periodic surface splitting and wire healing
 
@@ -743,8 +737,13 @@ stale in-memory pcurves cannot mask portability problems.
 ### 5.4 Mesh-blocking slivers, tangent pinch-wires, and clipping capping
 
 OCCT's shaded-solid exploration classifies a solid as *Opened* if even one face yields a
-NULL triangulation at the viewer's deflection. The audit reproduces CAD Assistant's
-profiles:
+NULL triangulation at the viewer's deflection. Before returning, `_clean_micro_sliver_faces`
+proactively collapses zero-area/sub-$10^{-4}\text{ mm}^2$ degenerate slivers (`ShapeFix_FixSmallFace`
+at `2.5e-3`–`5e-3 mm` under strict validity/tolerance guards), and `_split_thin_two_edge_lenses`
+proactively subdivides long curved edges (`n=4`) on ultra-thin 2–4 edge high-aspect curved
+crescents ($A / L_{\max} < 0.06\text{ mm}$, aspect $> 80$).
+
+Next, `_audit_prs_closed_meshing` reproduces CAD Assistant's deflection profiles:
 
 ```math
 (\text{relative},\ \text{angular}) \in \{(0.001,0.50),\ (0.001,0.35)\},
@@ -752,64 +751,39 @@ profiles:
 (\text{absolute},\ \text{angular}) \in \{(0.001,\ldots,0.004)\,L_{\max},\ 0.35\}.
 ```
 
-The audit runs **first**; if zero faces fail, the shape is returned untouched so real thin
-features (e.g. 0.01 mm connector steps) are never collapsed or tolerance-bloated. Only if a
-face fails are three staged repairs attempted in order, each guarded by validity,
-watertightness, void-shell, volume, non-manifold, and edge-tolerance checks:
+If zero faces fail across all profiles, the shape is returned untouched so real thin
+features are never collapsed or tolerance-bloated. Otherwise, staged repairs run in order,
+each guarded by validity, watertightness, void-shell, volume, non-manifold, and
+edge-tolerance checks:
 
 **Step A — Progressive tight sliver collapse.** `ShapeFix_FixSmallFace` escalates gently
 over $(10^{-3},\, 5\times 10^{-3},\, 1.5\times 10^{-2})\text{ mm}$ and is accepted only
 when unmeshed faces strictly decrease and maximum edge tolerance stays within
 $\max(1.25\,\tau_{\max},\, 10^{-3}\text{ mm})$.
 
-**Step B — Exact curved-edge midpoint splitting.** Long curved edges are split **only
-on failing faces** (`_split_edge_exact_subedges`): the sub-edges lie on the same 3D
-curve, so geometric error is exactly zero, while the maximum chord sagitta of the
-viewer's tessellation drops. For a circular arc of radius $R$ and angle $\theta$, chord
-deviation is
+**Step B — Tangent hole & single-wire narrow-waist pinch splitting.** Planar failing faces
+often have either an inner hole wire tangent to the outer boundary ($\mathrm{dist} < 10^{-2}\text{ mm}$)
+or a single outer wire whose opposite arcs pinch within $5$–$250\,\mu\text{m}$, causing
+`BRepMesh_IncrementalMesh` to reject the face with `IMeshData_SelfIntersectingWire`.
+`_split_tangent_pinch_wire_faces` merges any coincident vertices at the pinch, cuts across
+the local pinch direction or closest non-adjacent narrow waist with `BRepAlgoAPI_Section` +
+`BRepFeat_SplitShape` (**0.0 mm** geometric error), and iterates up to 3 passes.
 
-```math
-\delta \approx R\left(1-\cos\frac{\theta}{2}\right) \approx \frac{R\,\theta^2}{8},
-```
+**Step C — Exact `Defeaturing` of residual tiny slivers.** If any unmeshed microscopic
+sliver face ($A < 0.05\text{ mm}^2$) still persists (for example a sub-$0.1\,\mu\text{m}$-wide
+multi-arc ribbon isolated after waist splitting), `BRepAlgoAPI_Defeaturing` removes it cleanly
+by extending its adjacent B-Rep surfaces to exact intersection.
 
-so halving $\theta$ quarters the deviation without adding faces.
+**Step D — Escalating curved-edge midpoint splitting.** On remaining failing faces (`<= 16`
+non-degenerated edges), curved edges are split on the exact same 3D curve
+(`_split_edge_exact_subedges`, `n = 2 -> 4 -> 8`), reducing chord sagitta
+$\delta \approx R\theta^2 / 8$ with zero geometric distortion.
 
-**Step C — Tangent pinch-wire hole splitting.** Some CAD models contain a planar face
-where an inner hole wire of radius $r$ at distance $d$ is internally tangent to the
-outer boundary wire of radius $R = d + r$, touching it at a single pinch-point
-$p_{\text{pinch}}$. While Parasolid-based viewers tolerate this pinch topology,
-OCCT's `STEPControl_Reader` clamps incident edge parameter bounds within STEP
-`UNCERTAINTY`, leaving tiny opposite closing segments on the outer and inner wires at
-$p_{\text{pinch}}$. `BRepMesh_IncrementalMesh` rejects the entire face with
-`IMeshData_SelfIntersectingWire | IMeshData_Failure` (0 triangles), hiding the face
-and downgrading the solid to *Opened* in CAD Assistant.
-
-`_split_tangent_pinch_wire_faces` resolves this automatically with **0.0 mm geometric
-distortion**:
-
-- Detects planar failing faces with an inner wire $W_{\text{in}}$ satisfying
-  $\mathrm{dist}(W_{\text{in}}, W_{\text{out}}) < 10^{-2}\text{ mm}$
-  (`BRepExtrema_DistShapeShape`) and unifies any unmerged coincident vertex pair at
-  $p_{\text{pinch}}$ (`ShapeBuild_ReShape`, `TopAbs_FORWARD`) so no figure-8 bow-tie
-  wire forms.
-- Projects the hole centroid $c$ onto the face plane $\Pi$ and builds a cutting plane
-  through $c$ with normal $\mathbf{n}_{\text{cut}}$ along the in-plane pinch direction
-  (parallel to the common tangent at $p_{\text{pinch}}$):
-
-```math
-\mathbf{n}_{\text{cut}} = \mathrm{proj}_{\Pi}\!\left(p_{\text{pinch}} - c\right).
-```
-
-- Intersects the cutting plane exclusively with the failing face
-  (`BRepAlgoAPI_Section`), filters to the local chord edges incident to $W_{\text{in}}$
-  ($\min(\mathrm{dist}(v_1, W_{\text{in}}), \mathrm{dist}(v_2, W_{\text{in}})) < 0.05\text{ mm}$)
-  so neighboring unrelated holes are never touched, and splits the face in place via
-  `BRepFeat_SplitShape`, followed by `ShapeFix_Shape` and a 3D-curve STEP round-trip
-  audit across all 5 CAD Assistant deflection profiles.
-
-The pinched inner hole splits into clean non-pinched single-wire crescent sub-faces on
-the exact original plane, preserving volume and surface area identically while
-guaranteeing 100 % closed-solid rendering and clipping-plane capping in CAD Assistant.
+**Step E — Adaptive curvature-width sagitta + follow-up pinch splitting.** For eccentric
+ultra-thin curved crescents (where coarse deflection chord sagitta exceeds ribbon width $w$
+and creates acute pinch tips), each curved edge is subdivided with target chord
+$\max(\sqrt{0.5\,R\,w},\, 0.2\text{ mm})$ ($n\in[4,24]$) followed by up to 2 pinch-waist
+splits until all CAD Assistant deflection profiles report 0 unmeshed faces.
 
 ### 5.5 Final validation
 
@@ -1090,8 +1064,8 @@ $\approx \tfrac{\pi}{4}m^2$ rays. Typical settings:
 | Preset | Views | Grid | Use case |
 | :--- | :---: | :---: | :--- |
 | Fast | 26 | 112 | rapid iteration, obvious geometry |
-| Standard | 64 | 160 | default |
-| Fine | 162 | 200 | thin ribs, small bolts, ambiguous parts |
+| Standard | 64 | 160 | balanced speed vs. detail |
+| Fine | 162 | 200 | **default**; thin ribs, small bolts, recessed carrier features |
 
 Halving the grid step $s$ quadruples rays but also quarters the footprint area used in the
 Cauchy estimate; both estimators converge, so the *ratio* is stable while the noise floor
