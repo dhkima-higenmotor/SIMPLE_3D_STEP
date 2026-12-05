@@ -940,7 +940,7 @@ def _build_analytic_interior_core(
         dist_to_cav = ndimage.distance_transform_edt(~cavity_air) * pitch
 
         weld_overlap = max(1.2, pitch * 2.0)
-        wall_guard = min(float(inset_mm), max(1.25, pitch * 1.6))
+        wall_guard = max(1.25, pitch * 1.6)
         safe_solid_weld = solid & (dist_to_cav <= weld_overlap) & (dist_to_ext_air >= wall_guard)
 
         if r_close >= 0.75:
@@ -952,7 +952,11 @@ def _build_analytic_interior_core(
         else:
             dist_to_open_ext = dist_to_ext_air
 
-        effective_inset = max(float(inset_mm), pitch * 1.5)
+        # The inset must scale with the voxel pitch: an axis-aligned analytic slab's flat cap
+        # crosses a sloped freeform exterior by up to ~one slab height, so a 1.5*pitch inset
+        # lets the core surface as stair-step facets on thin sloped freeform walls. 2.2*pitch
+        # keeps the core strictly behind the exterior while still filling the interior.
+        effective_inset = max(float(inset_mm), pitch * 2.2)
         safe_cav = (
             cavity_air
             & (dist_to_ext_air >= pitch * 0.6)

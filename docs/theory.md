@@ -456,16 +456,21 @@ air $A_{\text{cav}} = A \setminus A_{\text{ext}}$.
 and $D_{\text{cav}} = \mathrm{EDT}(\neg A_{\text{cav}})\cdot h$. To fuse cleanly into
 internal walls without ever breaching an exterior surface, screw hole, or hollow shaft bore,
 the safe core combines cavity voxels (inset from wide open exterior air $A_{\text{open}}$ by
-$\max(\texttt{core\_inset\_mm}, 1.5h)$ and clear of narrow exterior throats by $0.6h$) with a
+$\max(\texttt{core\_inset\_mm}, 2.2h)$ and clear of narrow exterior throats by $0.6h$) with a
 guarded solid-wall weld rim:
 
 ```math
-C_{\text{weld}} = \left\{\,x \in S \;:\; D_{\text{cav}}(x) \le \max(1.2, 2.0h)\ \land\ D_{\text{ext}}(x) \ge \min(\texttt{core\_inset\_mm}, \max(1.25, 1.6h))\,\right\},
+C_{\text{weld}} = \left\{\,x \in S \;:\; D_{\text{cav}}(x) \le \max(1.2, 2.0h)\ \land\ D_{\text{ext}}(x) \ge \max(1.25, 1.6h)\,\right\},
 ```
 
 ```math
 C_{\text{safe}} = C_{\text{cav,safe}} \cup C_{\text{weld}}.
 ```
+
+The $2.2h$ inset is deliberately larger than one analytic slab height ($\approx 2h$): an
+axis-aligned slab's flat cap crosses a sloped freeform exterior by up to roughly one slab
+height, so a smaller inset lets the faceted core surface as stair-step facets on thin sloped
+freeform walls while a larger inset keeps it strictly behind the exterior.
 
 **26-direction sky-visibility carving.** Any air voxel in $C_{\text{safe}}$ that was *not*
 strictly sealed in raw $A = \neg S$ casts the 26 lattice directions (6 face + 12 edge + 8
@@ -1100,9 +1105,10 @@ drops.
 | `pcb_use_idf_supplement` | on | match sibling `.bdf`/`.ldf` IDF files and add STEP-missing parts as boxes |
 
 The inset and the grid pitch are coupled: the code enforces
-$\text{inset} \ge 1.6h$, so a coarser grid automatically widens the protected shell. If a
-wall is thinner than the inset, that wall's interior simply produces no core — by design,
-since filling it would risk crossing the exterior surface.
+$\text{inset} \ge 2.2h$ (and the solid-wall weld stays $\ge 1.6h$ from exterior air), so a
+coarser grid automatically widens the protected shell. If a wall is thinner than the inset,
+that wall's interior simply produces no core — by design, since filling it would risk
+crossing the exterior surface.
 
 ---
 

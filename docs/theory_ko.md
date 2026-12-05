@@ -446,17 +446,22 @@ $S \cup C_{\text{base}}$ 를 장벽으로 두고 모서리 $\mathbf{0}$ 에서 �
 
 **안전 코어 및 제어된 내벽 용접 오버랩.** $D_{\text{ext}} = \mathrm{EDT}(\neg A_{\text{ext}})\cdot h$,
 $D_{\text{cav}} = \mathrm{EDT}(\neg A_{\text{cav}})\cdot h$ 로 두고, 넓은 개방 외부 공기
-$A_{\text{open}}$ 으로부터 $\max(\texttt{core\_inset\_mm}, 1.5h)$, 좁은 외부 통로로부터 $0.6h$
+$A_{\text{open}}$ 으로부터 $\max(\texttt{core\_inset\_mm}, 2.2h)$, 좁은 외부 통로로부터 $0.6h$
 이상 떨어진 내부 공동 복셀과, 외부 공기 보호 여백을 만족하는 인접 내벽 솔리드 용접 림을
 결합합니다.
 
 ```math
-C_{\text{weld}} = \left\{\,x \in S \;:\; D_{\text{cav}}(x) \le \max(1.2, 2.0h)\ \land\ D_{\text{ext}}(x) \ge \min(\texttt{core\_inset\_mm}, \max(1.25, 1.6h))\,\right\},
+C_{\text{weld}} = \left\{\,x \in S \;:\; D_{\text{cav}}(x) \le \max(1.2, 2.0h)\ \land\ D_{\text{ext}}(x) \ge \max(1.25, 1.6h)\,\right\},
 ```
 
 ```math
 C_{\text{safe}} = C_{\text{cav,safe}} \cup C_{\text{weld}}.
 ```
+
+$2.2h$ 여유는 한 해석적 슬래브 높이($\approx 2h$)보다 의도적으로 큽니다. 축 정렬 슬래브의
+평평한 단면은 경사진 자유곡면 외관을 슬래브 높이만큼 가로지를 수 있으므로, 여유가 작으면
+얇은 경사 자유곡면 벽에 면분할 코어가 계단 형상으로 드러나고, 큰 여유는 코어를 외관
+뒤에 엄격히 머물게 합니다.
 
 **26방향 하늘 가시성 제거.** 원시 공기 $A = \neg S$ 에서 완전히 밀폐되지 않았던
 $C_{\text{safe}}$ 의 공기 복셀마다 26개 격자 방향(6면 + 12모서리 + 8코너 법선)
@@ -1068,9 +1073,9 @@ $K$ = 샘플당 광선 수, $R_{\text{grid}}$ = 코어 격자 해상도라 하�
 | `pcb_use_idf_supplement` | on | 동명 `.bdf`/`.ldf` IDF 대조 후 STEP 누락 부품만 직육면체 보완 |
 
 안전 여백과 격자 피치는 결합되어 있습니다. 코드는
-$\text{inset} \ge 1.6h$ 를 강제하므로 격자가 거칠수록 보호 셸이 자동으로 넓어집니다.
-벽 두께가 여백보다 얇으면 그 벽 내부에서는 코어가 생성되지 않습니다. 외관 곡면을
-가로지를 위험이 있으므로 이는 의도된 동작입니다.
+$\text{inset} \ge 2.2h$ 를 강제하고(내벽 용접은 외부 공기로부터 $\ge 1.6h$ 유지) 격자가
+거칠수록 보호 셸이 자동으로 넓어집니다. 벽 두께가 여백보다 얇으면 그 벽 내부에서는 코어가
+생성되지 않습니다. 외관 곡면을 가로지를 위험이 있으므로 이는 의도된 동작입니다.
 
 ---
 
