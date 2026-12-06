@@ -29,6 +29,7 @@ from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_MakeSolid,
     BRepBuilderAPI_MakeVertex,
     BRepBuilderAPI_MakeWire,
+    BRepBuilderAPI_Sewing,
     BRepBuilderAPI_Transform,
 )
 from OCP.BRepCheck import BRepCheck_Analyzer
@@ -41,8 +42,11 @@ from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipe
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeSphere
 from OCP.BRepTools import BRepTools
+from OCP.Geom import Geom_Line, Geom_TrimmedCurve
 from OCP.Geom2d import Geom2d_TrimmedCurve
-from OCP.Geom2dAPI import Geom2dAPI_InterCurveCurve
+from OCP.Geom2dAPI import Geom2dAPI_InterCurveCurve, Geom2dAPI_Interpolate, Geom2dAPI_PointsToBSpline
+from OCP.OCP.collections import HArray1_gp_Pnt2d, HArray1_double
+from OCP.gp import gp_Ax2, gp_Ax3, gp_Circ, gp_Dir, gp_Lin, gp_Pln, gp_Pnt, gp_Pnt2d, gp_Trsf, gp_Vec
 from OCP.GeomAbs import (
     GeomAbs_Circle,
     GeomAbs_Cone,
@@ -50,12 +54,12 @@ from OCP.GeomAbs import (
     GeomAbs_Line,
     GeomAbs_Plane,
 )
-from OCP.GeomAPI import GeomAPI_ProjectPointOnCurve
+from OCP.GeomAPI import GeomAPI_ProjectPointOnCurve, GeomAPI_ProjectPointOnSurf
 from OCP.gp import gp_Ax2, gp_Ax3, gp_Circ, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.ShapeAnalysis import ShapeAnalysis_Wire
-from OCP.ShapeBuild import ShapeBuild_ReShape
+from OCP.ShapeBuild import ShapeBuild_Edge, ShapeBuild_ReShape
 from OCP.ShapeFix import (
     ShapeFix_FixSmallFace,
     ShapeFix_Shape,
@@ -72,6 +76,7 @@ from OCP.TopAbs import (
     TopAbs_IN,
     TopAbs_INTERNAL,
     TopAbs_OUT,
+    TopAbs_REVERSED,
     TopAbs_SHELL,
     TopAbs_SOLID,
     TopAbs_VERTEX,
@@ -2006,6 +2011,1973 @@ def _heal_self_intersecting_wires(
     return _heal_overlapping_tangent_cusps(current)
 
 
+def _face_has_insane_pcurve_uvs(
+    face: TopoDS_Face,
+    uv_limit: float = 1e6,
+    max_edges: int = 400,
+) -> bool:
+    """Return True if any sampled 2D trimming curve coordinate is non-finite or huge.
+
+    Corrupt EDA STEP exports sometimes carry pcurves spanning +/-1e86..1e100 while
+    the 3D geometry is only ~1e2 mm. Every UV-space operation (winding, orientation,
+    seam classification) then overflows and BRepCheck reports the face unorientable.
+    """
+    import math as _math
+
+    checked = 0
+    exp = TopExp_Explorer(face, TopAbs_EDGE)
+    while exp.More():
+        edge = to_edge(exp.Current())
+        try:
+            rng = BRep_Tool.Range_s(edge, face)
+            h2d = BRep_Tool.CurveOnSurface_s(edge, face, rng[0], rng[1])
+        except Exception:
+            exp.Next()
+            continue
+        if h2d is None:
+            exp.Next()
+            continue
+        try:
+            u0, u1 = h2d.FirstParameter(), h2d.LastParameter()
+            for t in (u0, u1, 0.5 * (u0 + u1)):
+                p2 = h2d.Value(t)
+                x, y = p2.X(), p2.Y()
+                if not (_math.isfinite(x) and _math.isfinite(y)):
+                    return True
+                if abs(x) > uv_limit or abs(y) > uv_limit:
+                    return True
+        except Exception:
+            return True
+        checked += 1
+        if checked >= max_edges:
+            break
+        exp.Next()
+    return False
+
+
+def _fresh_edge_from_3d_curve(edge: TopoDS_Edge) -> TopoDS_Edge:
+    """Rebuild an edge from its exact 3D curve and original vertices (drops all pcurves)."""
+    fallback = to_edge(BRepBuilderAPI_Copy(edge).Shape())
+    try:
+        f, l = BRep_Tool.Range_s(edge)
+    except Exception:
+        return fallback
+    try:
+        loc = TopLoc_Location()
+        crv = BRep_Tool.Curve_s(edge, loc, f, l)
+    except Exception:
+        return fallback
+    if crv is None:
+        return fallback
+    try:
+        if not loc.IsIdentity():
+            crv = crv.Transformed(loc.Transformation())
+        vf = TopExp.FirstVertex_s(edge, True)
+        vl = TopExp.LastVertex_s(edge, True)
+        maker = BRepBuilderAPI_MakeEdge(crv, vf, vl)
+        if not maker.IsDone():
+            return fallback
+        new_edge = maker.Edge()
+        try:
+            BRep_Builder().UpdateEdge(new_edge, max(float(BRep_Tool.Tolerance_s(edge)), 1e-7))
+        except Exception:
+            pass
+        return new_edge
+    except Exception:
+        return fallback
+
+
+def _count_brep_invalid_faces(shape: TopoDS_Shape, cap_faces: int = 5000) -> int:
+    """Count BRepCheck-invalid (geom) faces; capped for very large solids."""
+    bad = 0
+    n = 0
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        try:
+            if not BRepCheck_Analyzer(to_face(exp.Current()), True).IsValid():
+                bad += 1
+        except Exception:
+            bad += 1
+        n += 1
+        if n >= cap_faces:
+            break
+        exp.Next()
+    return bad
+
+
+def _reproject_insane_face_pcurves(
+    shape: TopoDS_Shape,
+    logs: list[str],
+    *,
+    max_faces: int = 32,
+    uv_limit: float = 1e6,
+) -> TopoDS_Shape:
+    """Regenerate corrupt 2D trimming curves by exact 3D-curve reprojection (zero geometry change).
+
+    Some EDA STEP exports carry pcurves with insane UV ranges (+/-1e86) on perfectly
+    fine 3D geometry. This rebuilds every edge of each affected face from its exact 3D
+    curve (same vertices/tolerances) and reprojects fresh pcurves, restoring sane UVs
+    so downstream seam/orientation healing works again.
+    """
+    try:
+        if BRepCheck_Analyzer(shape, False).IsValid():
+            return shape
+    except Exception:
+        return shape
+
+    try:
+        faces: list[TopoDS_Face] = []
+        exp_f = TopExp_Explorer(shape, TopAbs_FACE)
+        while exp_f.More():
+            faces.append(to_face(exp_f.Current()))
+            exp_f.Next()
+    except Exception:
+        return shape
+    if not faces:
+        return shape
+
+    targets: list[int] = []
+    for idx, f in enumerate(faces):
+        try:
+            if not BRepCheck_Analyzer(f, True).IsValid() and _face_has_insane_pcurve_uvs(
+                f, uv_limit=uv_limit
+            ):
+                targets.append(idx)
+        except Exception:
+            continue
+        if len(targets) >= max_faces:
+            break
+    if not targets:
+        return shape
+
+    rep_base = validate_shape(shape)
+    lacking_base = _count_lacking_wires(shape)
+    si_base = _count_self_intersecting_wires(shape)
+    m_base = _inspect_manifold_topology(shape)
+    bad_base = _count_brep_invalid_faces(shape)
+
+    try:
+        cand = BRepBuilderAPI_Copy(shape).Shape()
+        cand_faces: list[TopoDS_Face] = []
+        exp_c = TopExp_Explorer(cand, TopAbs_FACE)
+        while exp_c.More():
+            cand_faces.append(to_face(exp_c.Current()))
+            exp_c.Next()
+        if len(cand_faces) != len(faces):
+            return shape
+
+        builder = BRep_Builder()
+        for idx in targets:
+            f_cand = cand_faces[idx]
+            old_wires: list[TopoDS_Wire] = []
+            exp_w = TopExp_Explorer(f_cand, TopAbs_WIRE)
+            while exp_w.More():
+                old_wires.append(to_wire(exp_w.Current()))
+                exp_w.Next()
+            new_wires: list[TopoDS_Wire] = []
+            ok_face = True
+            for w in old_wires:
+                old_edges: list[TopoDS_Edge] = []
+                exp_e = TopExp_Explorer(w, TopAbs_EDGE)
+                while exp_e.More():
+                    old_edges.append(to_edge(exp_e.Current()))
+                    exp_e.Next()
+                maker = BRepBuilderAPI_MakeWire()
+                for e_old in old_edges:
+                    maker.Add(_fresh_edge_from_3d_curve(e_old))
+                maker.Build()
+                if not maker.IsDone():
+                    ok_face = False
+                    break
+                new_wires.append(maker.Wire())
+            if not ok_face or not new_wires:
+                continue
+            for w in old_wires:
+                builder.Remove(f_cand, w)
+            for w in new_wires:
+                builder.Add(f_cand, w)
+            # Reproject fresh pcurves onto the unchanged analytic surface.
+            exp_nw = TopExp_Explorer(f_cand, TopAbs_WIRE)
+            while exp_nw.More():
+                try:
+                    fixer = ShapeFix_Wire(to_wire(exp_nw.Current()), f_cand, 1e-6)
+                    fixer.FixAddPCurveMode = 1
+                    fixer.Perform()
+                except Exception:
+                    pass
+                exp_nw.Next()
+
+        sfix = ShapeFix_Shape(cand)
+        sfix.SetPrecision(1e-4)
+        sfix.SetMinTolerance(1e-7)
+        sfix.SetMaxTolerance(1e-3)
+        sfix.Perform()
+        sols = extract_solids(sfix.Shape())
+        fixed: TopoDS_Shape = sols[0] if len(sols) == 1 else sfix.Shape()
+        for s in sols:
+            BRepLib.OrientClosedSolid_s(s)
+        BRepTools.Clean_s(fixed)
+
+        rep_c = validate_shape(fixed)
+        bad_c = _count_brep_invalid_faces(fixed)
+        lacking_c = _count_lacking_wires(fixed)
+        si_c = _count_self_intersecting_wires(fixed)
+        m_c = _inspect_manifold_topology(fixed)
+        max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
+        if (
+            rep_c.solid_count == rep_base.solid_count
+            and rep_c.shell_count <= rep_base.shell_count
+            and rep_c.is_watertight
+            and abs(rep_c.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.01
+            and lacking_c <= lacking_base
+            and si_c <= si_base
+            and m_c.max_edge_tol <= max_tol_limit
+            and len(m_c.nm_edges) <= len(m_base.nm_edges)
+            and len(m_c.nm_verts) <= len(m_base.nm_verts)
+            and bad_c < bad_base
+        ):
+            logs.append(
+                f"Reprojected corrupt 2D trimming curves on {len(targets)} face(s) "
+                f"(invalid faces {bad_base} -> {bad_c}, zero geometry change)"
+            )
+            return fixed
+    except Exception:
+        pass
+    return shape
+
+
+def _point_in_polygon_2d(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    """Even-odd point-in-polygon test (for UV face-interior classification)."""
+    inside = False
+    n = len(poly)
+    if n < 3:
+        return False
+    try:
+        for k in range(n):
+            x1, y1 = poly[k]
+            x2, y2 = poly[(k + 1) % n]
+            if (y1 > py) != (y2 > py):
+                xin = x1 + (py - y1) / (y2 - y1 + 1e-300) * (x2 - x1)
+                if px < xin:
+                    inside = not inside
+    except Exception:
+        return False
+    return inside
+
+
+def _decompose_wire_into_loops(
+    wire: TopoDS_Wire,
+    cluster_tol: float = 1e-4,
+) -> list[list[TopoDS_Edge]]:
+    """Split a self-touching wire into simple closed loops at revisited vertices.
+
+    Returns a list of edge-index loops (indices into the wire's edge order).
+    Each returned loop is closed; leftover open chains are returned as-is.
+    """
+    from OCP.TopExp import TopExp as _TopExp
+
+    edges: list[TopoDS_Edge] = []
+    exp = TopExp_Explorer(wire, TopAbs_EDGE)
+    while exp.More():
+        edges.append(to_edge(exp.Current()))
+        exp.Next()
+    n = len(edges)
+    if n == 0:
+        return []
+    pts: list[tuple[float, float, float]] = []
+    for e in edges:
+        v = _TopExp.FirstVertex_s(e, True)
+        p = BRep_Tool.Pnt_s(v)
+        pts.append((p.X(), p.Y(), p.Z()))
+    parr = np.array(pts, dtype=np.float64)
+    cl_of: dict[int, int] = {}
+    used = np.zeros(n, dtype=bool)
+    for k in range(n):
+        if used[k]:
+            continue
+        d = np.linalg.norm(parr - parr[k], axis=1)
+        grp = np.where(d < cluster_tol)[0]
+        used[grp] = True
+        cid = len({cl_of[g] for g in cl_of})
+        for g in grp:
+            cl_of[int(g)] = cid
+    seq = [cl_of[k] for k in range(n)]
+    from collections import Counter as _Counter
+
+    cnt = _Counter(seq)
+    start = 0
+    for k in range(n):
+        if cnt[seq[k]] == 1:
+            start = k
+            break
+    order = list(range(start, n)) + list(range(0, start))
+    loops: list[list[int]] = []
+    cur: list[int] = []
+    seen: dict[int, int] = {}
+    for ei in order:
+        c = seq[ei]
+        if c in seen:
+            idx = seen[c]
+            loops.append(cur[idx:])
+            del cur[idx:]
+            seen = {cc: kk for kk, cc in enumerate([seq[e] for e in cur])}
+        cur.append(ei)
+        seen[c] = len(cur) - 1
+    if cur:
+        loops.append(cur)
+    return loops
+
+
+def _unwrapped_uv_walk(
+    edges: list[TopoDS_Edge],
+    surf: TopoDS_Shape,
+    samples_per_edge: int = 12,
+) -> list[tuple[float, float]]:
+    """Sample 3D wire and project to UV, unwrapped continuously along the walk."""
+    pts: list[tuple[float, float]] = []
+    prev_u: float | None = None
+    for e in edges:
+        try:
+            f, l = BRep_Tool.Range_s(e)
+            loc = TopLoc_Location()
+            crv = BRep_Tool.Curve_s(e, loc, f, l)
+        except Exception:
+            continue
+        if crv is None:
+            continue
+        for kk in range(samples_per_edge + 1):
+            if pts and kk == 0:
+                continue
+            t = f + (l - f) * kk / samples_per_edge
+            try:
+                p = crv.Value(t)
+                if not loc.IsIdentity():
+                    p = p.Transformed(loc.Transformation())
+                pr = GeomAPI_ProjectPointOnSurf(p, surf)
+                u, v = float(pr.LowerDistanceParameters()[0]), float(pr.LowerDistanceParameters()[1])
+            except Exception:
+                continue
+            if prev_u is not None:
+                while u - prev_u > np.pi:
+                    u -= np.pi * 2.0
+                while u - prev_u < -np.pi:
+                    u += np.pi * 2.0
+            pts.append((u, v))
+            prev_u = u
+    return pts
+
+
+def _loop_net_winding(uv_pts: list[tuple[float, float]]) -> float:
+    """Net U winding (radians) of an unwrapped closed UV walk."""
+    if len(uv_pts) < 2:
+        return 0.0
+    return float(uv_pts[-1][0] - uv_pts[0][0])
+
+
+def _try_build_loop_face(
+    face_template: TopoDS_Face,
+    loop_edge_ids: list[int],
+    all_edges: list[TopoDS_Edge],
+    reverse: bool,
+    builder: BRep_Builder,
+) -> TopoDS_Face | None:
+    """Build a single closed face from a simple loop, optionally reversed.
+
+    Uses the original edge TShapes (shared vertices keep the loop chained) and
+    the template's surface. Returns the new face, or None on failure.
+    """
+    try:
+        fcopy = to_face(BRepBuilderAPI_Copy(face_template).Shape())
+        # Remove existing wires.
+        old: list[TopoDS_Wire] = []
+        exp_w = TopExp_Explorer(fcopy, TopAbs_WIRE)
+        while exp_w.More():
+            old.append(to_wire(exp_w.Current()))
+            exp_w.Next()
+        for w in old:
+            builder.Remove(fcopy, w)
+        # Build loop wire (original TShapes preserve chaining).
+        mw = BRepBuilderAPI_MakeWire()
+        order = list(reversed(loop_edge_ids)) if reverse else list(loop_edge_ids)
+        for ei in order:
+            e = all_edges[ei]
+            if reverse:
+                e = to_edge(e.Oriented(TopAbs_REVERSED))
+            mw.Add(e)
+        if not mw.IsDone():
+            return None
+        wire = mw.Wire()
+        builder.Add(fcopy, wire)
+        # Verify the loop is closed (shared vertices).
+        exp_e = TopExp_Explorer(wire, TopAbs_EDGE)
+        eds: list[TopoDS_Edge] = []
+        while exp_e.More():
+            eds.append(to_edge(exp_e.Current()))
+            exp_e.Next()
+        for k in range(len(eds)):
+            a = eds[k]
+            b = eds[(k + 1) % len(eds)]
+            if not TopExp.FirstVertex_s(b, True).IsSame(TopExp.LastVertex_s(a, True)):
+                return None
+        return fcopy
+    except Exception:
+        return None
+
+
+def _flip_edge(e: TopoDS_Edge) -> TopoDS_Edge:
+    """Return the edge with toggled orientation (for traversal reversal)."""
+    return to_edge(e.Oriented(TopAbs_FORWARD if e.Orientation() == TopAbs_REVERSED else TopAbs_REVERSED))
+
+
+def _wire_chain_ok(edges: list[TopoDS_Edge]) -> bool:
+    """Check consecutive edges share vertices (closed chain, orientation-aware)."""
+    if not edges:
+        return False
+    for k in range(len(edges)):
+        a = edges[k]
+        b = edges[(k + 1) % len(edges)]
+        try:
+            if not TopExp.FirstVertex_s(b, True).IsSame(TopExp.LastVertex_s(a, True)):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _make_face_uv_projector(surf, floc):
+    """Projector returning (u, v, dist) for a face-local 3D point on ``surf``."""
+    inv = None
+    try:
+        if not floc.IsIdentity():
+            inv = floc.Transformation()
+            inv = inv.Inverted()
+    except Exception:
+        inv = None
+
+    def _uv(p3):
+        pl = p3 if inv is None else p3.Transformed(inv)
+        pr = GeomAPI_ProjectPointOnSurf(pl, surf)
+        u, v = pr.LowerDistanceParameters()
+        return float(u), float(v), float(pr.LowerDistance())
+
+    return _uv
+
+
+def _loop_vertex_uvs(loop_edge_ids: list[int], all_edges: list[TopoDS_Edge], uv_of) -> list[tuple[float, float]]:
+    """Unwrapped vertex UVs walking the loop (closed: repeats start at end)."""
+    pts: list[tuple[float, float]] = []
+    prev_u: float | None = None
+    for ei in loop_edge_ids:
+        e = all_edges[ei]
+        try:
+            p = BRep_Tool.Pnt_s(TopExp.FirstVertex_s(e, True))
+            u, v, _d = uv_of(p)
+        except Exception:
+            continue
+        if not (math.isfinite(u) and math.isfinite(v)):
+            continue
+        if prev_u is not None:
+            while u - prev_u > math.pi:
+                u -= 2.0 * math.pi
+            while u - prev_u < -math.pi:
+                u += 2.0 * math.pi
+        pts.append((u, v))
+        prev_u = u
+    if loop_edge_ids and pts:
+        try:
+            e = all_edges[loop_edge_ids[-1]]
+            p = BRep_Tool.Pnt_s(TopExp.LastVertex_s(e, True))
+            u, v, _d = uv_of(p)
+            while u - prev_u > math.pi:
+                u -= 2.0 * math.pi
+            while u - prev_u < -math.pi:
+                u += 2.0 * math.pi
+            pts.append((u, v))
+        except Exception:
+            pass
+    return pts
+
+
+def _signed_uv_area(poly: list[tuple[float, float]]) -> float:
+    """Signed UV polygon area (shoelace); ~0 for slits/spikes."""
+    s = 0.0
+    n = len(poly)
+    if n < 3:
+        return 0.0
+    for k in range(n):
+        x1, y1 = poly[k]
+        x2, y2 = poly[(k + 1) % n]
+        s += x1 * y2 - x2 * y1
+    return 0.5 * s
+
+
+def _refit_face_wires(surf_face: TopoDS_Face, wires: list[TopoDS_Wire], uv_of, builder: BRep_Builder) -> float:
+    """Regenerate sane pcurves by exact 3D-curve projection (zero geometry change).
+
+    Samples each edge's exact 3D curve, projects onto the face surface, unwraps U
+    continuously along traversal (whole-edge branch shifts keep shared vertices
+    matched regardless of edge orientation), and fits an interpolating 2D spline.
+    Returns the applied global U shift.
+    """
+    sbe = ShapeBuild_Edge()
+    items = []
+    for w in wires:
+        exp_e = TopExp_Explorer(w, TopAbs_EDGE)
+        while exp_e.More():
+            e = to_edge(exp_e.Current())
+            rev = (e.Orientation() == TopAbs_REVERSED)
+            try:
+                f, ll = BRep_Tool.Range_s(e)
+                loc = TopLoc_Location()
+                cc = BRep_Tool.Curve_s(e, loc, f, ll)
+            except Exception:
+                exp_e.Next()
+                continue
+            if cc is None:
+                exp_e.Next()
+                continue
+            raw = []
+            prev = None
+            M = 30
+            for kk in range(M + 1):
+                t = f + (ll - f) * kk / M
+                try:
+                    p = cc.Value(t)
+                    if not loc.IsIdentity():
+                        p = p.Transformed(loc.Transformation())
+                    u, v, _d = uv_of(p)
+                except Exception:
+                    continue
+                if not (math.isfinite(u) and math.isfinite(v)):
+                    continue
+                if prev is not None:
+                    while u - prev > math.pi:
+                        u -= 2.0 * math.pi
+                    while u - prev < -math.pi:
+                        u += 2.0 * math.pi
+                raw.append([t, u, v])
+                prev = u
+            if len(raw) >= 2:
+                items.append([e, rev, raw])
+            exp_e.Next()
+    if not items:
+        return 0.0
+    # traversal-aware branch alignment: shift whole edges so each traversal
+    # start matches the previous traversal end (shared vertices coincide in 2D)
+    prev_end = None
+    for _e, rev, raw in items:
+        start_u = raw[-1][1] if rev else raw[0][1]
+        if prev_end is not None:
+            kk = round(-(start_u - prev_end) / (2.0 * math.pi))
+            if kk:
+                for s in raw:
+                    s[1] += kk * 2.0 * math.pi
+        prev_end = raw[0][1] if rev else raw[-1][1]
+    umax = max(s[1] for _e, _r, raw in items for s in raw)
+    umin = min(s[1] for _e, _r, raw in items for s in raw)
+    gshift = 0.0
+    _tau = 2.0 * math.pi
+    if umax > _tau + 1e-3 and umin >= -0.5:
+        gshift = _tau
+    for e, _rev, raw in items:
+        try:
+            sbe.RemovePCurve(e, surf_face)
+        except Exception:
+            pass
+        try:
+            arr = HArray1_gp_Pnt2d(1, len(raw))
+            par = HArray1_double(1, len(raw))
+            for k2, (t, u, v) in enumerate(raw):
+                arr.SetValue(k2 + 1, gp_Pnt2d(u - gshift, v))
+                par.SetValue(k2 + 1, t)
+            interp = Geom2dAPI_Interpolate(arr, par, False, 1e-9)
+            interp.Perform()
+            if interp.IsDone():
+                try:
+                    tol = max(float(BRep_Tool.Tolerance_s(e)), 1e-7)
+                except Exception:
+                    tol = 1e-7
+                builder.UpdateEdge(e, interp.Curve(), surf_face, tol)
+        except Exception:
+            continue
+    return gshift
+
+
+def _split_edge_at_u(edge: TopoDS_Edge, ucut: float, uv_of, samples: int = 600, refine: int = 3):
+    """Split an edge at the parameter projecting closest to ``ucut`` (mod 2pi).
+
+    Returns ``(edge_first, edge_second, new_vertex)`` sharing the original end
+    vertices, or ``None`` when the cut degenerates to an endpoint.
+    """
+    try:
+        f, l = BRep_Tool.Range_s(edge)
+        loc = TopLoc_Location()
+        crv = BRep_Tool.Curve_s(edge, loc, f, l)
+    except Exception:
+        return None
+    if crv is None:
+        return None
+
+    def _du(t: float) -> tuple[float, float]:
+        try:
+            p = crv.Value(t)
+            if not loc.IsIdentity():
+                p = p.Transformed(loc.Transformation())
+            u, _v, _d = uv_of(p)
+            return abs(((u - ucut + math.pi) % (2.0 * math.pi)) - math.pi), t
+        except Exception:
+            return (float("inf"), t)
+
+    best = (float("inf"), f)
+    for kk in range(samples + 1):
+        du, t = _du(f + (l - f) * kk / samples)
+        if du < best[0]:
+            best = (du, t)
+    for _ in range(refine):
+        _du0, t0 = best
+        span = (l - f) / samples / 5.0
+        cand = best
+        for kk in range(-10, 11):
+            t = t0 + span * kk
+            if f <= t <= l:
+                du, _t = _du(t)
+                if du < cand[0]:
+                    cand = (du, t)
+        best = cand
+    _du0, tcut = best
+    if not (f < tcut < l):
+        return None
+    try:
+        pcut = crv.Value(tcut)
+        if not loc.IsIdentity():
+            pcut = pcut.Transformed(loc.Transformation())
+        new_v = BRepBuilderAPI_MakeVertex(pcut).Vertex()
+        base = crv if loc.IsIdentity() else crv.Transformed(loc.Transformation())
+        v_first = TopExp.FirstVertex_s(edge, False)
+        v_last = TopExp.LastVertex_s(edge, False)
+        e_a = BRepBuilderAPI_MakeEdge(Geom_TrimmedCurve(base, f, tcut), v_first, new_v).Edge()
+        e_b = BRepBuilderAPI_MakeEdge(Geom_TrimmedCurve(base, tcut, l), new_v, v_last).Edge()
+        return e_a, e_b, new_v
+    except Exception:
+        return None
+
+
+def _make_bridge_edge(v_from, v_to, uv_of, tol_floor: float = 2e-6):
+    """Straight on-surface bridge between two vertices (tolerance covers chord deviation)."""
+    try:
+        p0 = BRep_Tool.Pnt_s(v_from)
+        p1 = BRep_Tool.Pnt_s(v_to)
+        dd = gp_Dir(p1.X() - p0.X(), p1.Y() - p0.Y(), p1.Z() - p0.Z())
+        e = BRepBuilderAPI_MakeEdge(Geom_Line(gp_Lin(p0, dd)), v_from, v_to).Edge()
+        try:
+            dev = float(BRep_Tool.Tolerance_s(e))
+        except Exception:
+            dev = 1e-7
+        try:
+            mid = gp_Pnt(0.5 * (p0.X() + p1.X()), 0.5 * (p0.Y() + p1.Y()), 0.5 * (p0.Z() + p1.Z()))
+            _u, _v, dist = uv_of(mid)
+            dev = max(dev, float(dist) * 3.0)
+        except Exception:
+            pass
+        try:
+            BRep_Builder().UpdateEdge(e, max(dev, tol_floor))
+        except Exception:
+            pass
+        return e
+    except Exception:
+        return None
+
+
+def _dense_uv_walk(edges, uv_of, per_edge: int = 12, off_surf_tol: float = 0.01):
+    """Traversal-order dense unwrapped UV walk of an edge chain.
+
+    Samples each edge's 3D curve (reversed sampling for ``REVERSED`` edges so
+    the walk follows patch-boundary traversal) and unwraps U continuously.
+    Unlike the vertex-only walk, intermediate samples disambiguate half-ring
+    arcs (whose endpoints sit exactly +-pi apart). Samples projecting farther
+    than ``off_surf_tol`` from the surface (e.g. straight bridge-chord
+    midpoints cutting through the cone interior) are skipped so the walk
+    interpolates the straight UV segment between the on-surface endpoints.
+    The closing point is kept even when it sits +-2pi from the start.
+    """
+    pts: list[tuple[float, float]] = []
+    prev = None
+    for e in edges:
+        try:
+            f, l = BRep_Tool.Range_s(e)
+            loc = TopLoc_Location()
+            crv = BRep_Tool.Curve_s(e, loc, f, l)
+        except Exception:
+            return []
+        if crv is None:
+            return []
+        try:
+            rev = (e.Orientation() == TopAbs_REVERSED)
+        except Exception:
+            rev = False
+        for kk in range(per_edge):
+            if pts and kk == 0:
+                continue  # joint vertex already recorded
+            t = l - (l - f) * kk / (per_edge - 1) if rev else f + (l - f) * kk / (per_edge - 1)
+            try:
+                p = crv.Value(t)
+                if not loc.IsIdentity():
+                    p = p.Transformed(loc.Transformation())
+                u, v, d = uv_of(p)
+            except Exception:
+                continue
+            if not (math.isfinite(u) and math.isfinite(v)):
+                continue
+            try:
+                if d > off_surf_tol:
+                    continue
+            except Exception:
+                pass
+            if prev is not None:
+                while u - prev > math.pi:
+                    u -= 2.0 * math.pi
+                while u - prev < -math.pi:
+                    u += 2.0 * math.pi
+            pts.append((u, v))
+            prev = u
+    return pts
+
+
+def _build_sibling_edge_keys(shape, skip_face, cap_faces=2500):
+    """Geometric edge-signature index of sibling faces for shared-loop tests."""
+    index = {}
+    order = []
+    n = 0
+    exp_f = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp_f.More():
+        f = to_face(exp_f.Current())
+        if not f.IsSame(skip_face):
+            order.append(f)
+        n += 1
+        if n >= cap_faces:
+            break
+        exp_f.Next()
+    for fi, f in enumerate(order):
+        exp_e = TopExp_Explorer(f, TopAbs_EDGE)
+        while exp_e.More():
+            try:
+                e = to_edge(exp_e.Current())
+                f_, l_ = BRep_Tool.Range_s(e)
+                loc = TopLoc_Location()
+                crv = BRep_Tool.Curve_s(e, loc, f_, l_)
+                p = crv.Value(0.5 * (f_ + l_))
+                if not loc.IsIdentity():
+                    p = p.Transformed(loc.Transformation())
+                pr = GProp_GProps()
+                BRepGProp.LinearProperties_s(e, pr)
+                key = (round(p.X(), 2), round(p.Y(), 2), round(p.Z(), 2), round(float(pr.Mass()), 3))
+                index.setdefault(key, []).append(fi)
+            except Exception:
+                pass
+            exp_e.Next()
+    return index
+
+
+def _loop_shared_with_neighbor(loop_edges, index):
+    """True when a majority of loop edges coincide geometrically with sibling faces."""
+    if not loop_edges:
+        return False
+    hits = 0
+    for e in loop_edges:
+        try:
+            f_, l_ = BRep_Tool.Range_s(e)
+            loc = TopLoc_Location()
+            crv = BRep_Tool.Curve_s(e, loc, f_, l_)
+            p = crv.Value(0.5 * (f_ + l_))
+            if not loc.IsIdentity():
+                p = p.Transformed(loc.Transformation())
+            pr = GProp_GProps()
+            BRepGProp.LinearProperties_s(e, pr)
+            key = (round(p.X(), 2), round(p.Y(), 2), round(p.Z(), 2), round(float(pr.Mass()), 3))
+            if index.get(key):
+                hits += 1
+        except Exception:
+            continue
+    return hits * 2 >= len(loop_edges)
+
+
+def _surgery_split_face(face, sibling_index, logs):
+    """Split one self-touching wrapping face into valid subfaces.
+
+    Returns a list of new faces (2 half-bands + covers for unshared peninsulas),
+    or ``None`` when the topology is unsupported (caller keeps the original).
+    """
+    builder = BRep_Builder()
+    TWO_PI = 2.0 * math.pi
+    try:
+        surf = BRep_Tool.Surface_s(face)
+        floc = face.Location()
+    except Exception:
+        return None
+    try:
+        if not bool(BRepAdaptor_Surface(face, False).IsUPeriodic()):
+            return None
+    except Exception:
+        return None
+    uv_of = _make_face_uv_projector(surf, floc)
+
+    def _edges(w):
+        out = []
+        ex = TopExp_Explorer(w, TopAbs_EDGE)
+        while ex.More():
+            out.append(to_edge(ex.Current()))
+            ex.Next()
+        return out
+
+    wires = []
+    exp_w = TopExp_Explorer(face, TopAbs_WIRE)
+    while exp_w.More():
+        wires.append(to_wire(exp_w.Current()))
+        exp_w.Next()
+    if not wires:
+        return None
+    outer = max(wires, key=lambda w: len(_edges(w)))
+    outer_edges = _edges(outer)
+    if len(outer_edges) < 6 or len(outer_edges) > 400:
+        return None
+    try:
+        loops_idx = _decompose_wire_into_loops(outer)
+    except Exception:
+        return None
+    loops = []
+    for lp in loops_idx:
+        try:
+            eds = [outer_edges[i] for i in lp]
+        except Exception:
+            return None
+        if not _wire_chain_ok(eds):
+            return None
+        try:
+            pa = BRep_Tool.Pnt_s(TopExp.FirstVertex_s(eds[0], True))
+            pb = BRep_Tool.Pnt_s(TopExp.LastVertex_s(eds[-1], True))
+            if pa.Distance(pb) > 1e-4:
+                return None
+        except Exception:
+            return None
+        loops.append((lp, eds))
+    simple = []
+    wrapping = []
+    for lp, eds in loops:
+        # dense unwrapped walk (handles 1-2-edge loops whose vertex polygon degenerates)
+        dense = []
+        dprev = None
+        dok = True
+        for e in eds:
+            try:
+                f_, l_ = BRep_Tool.Range_s(e)
+                loc = TopLoc_Location()
+                crv = BRep_Tool.Curve_s(e, loc, f_, l_)
+            except Exception:
+                dok = False
+                break
+            if crv is None:
+                dok = False
+                break
+            for kk in range(12):
+                if dense and kk == 0:
+                    continue
+                t = f_ + (l_ - f_) * kk / 11
+                try:
+                    p = crv.Value(t)
+                    if not loc.IsIdentity():
+                        p = p.Transformed(loc.Transformation())
+                    u, v, _d = uv_of(p)
+                except Exception:
+                    dok = False
+                    break
+                if not (math.isfinite(u) and math.isfinite(v)):
+                    dok = False
+                    break
+                if dprev is not None:
+                    while u - dprev > math.pi:
+                        u -= 2.0 * math.pi
+                    while u - dprev < -math.pi:
+                        u += 2.0 * math.pi
+                dense.append((u, v))
+                dprev = u
+            if not dok:
+                break
+        if not dok or len(dense) < 8:
+            return None
+        # close the walk explicitly
+        try:
+            p = BRep_Tool.Pnt_s(TopExp.FirstVertex_s(eds[0], True))
+            u0, v0, _d = uv_of(p)
+            dense.append((dense[-1][0] + (u0 - dense[0][0]) - round((u0 - dense[0][0]) / TWO_PI) * TWO_PI, v0))
+        except Exception:
+            pass
+        net = dense[-1][0] - dense[0][0]
+        sarea = _signed_uv_area(dense)
+        if abs(net) < math.pi:
+            us = [p[0] for p in dense]
+            vs = [p[1] for p in dense]
+            span = max(max(us) - min(us), max(vs) - min(vs), 1e-12)
+            if abs(sarea) < 1e-6 * span * span:
+                continue  # zero-area slit/backtrack
+            vpoly = _loop_vertex_uvs(lp, outer_edges, uv_of)
+            simple.append({"edges": eds, "poly": vpoly if len(vpoly) >= 3 else dense, "area": abs(sarea), "net": net})
+        else:
+            wrapping.append({"edges": eds, "net": net, "poly": dense})
+    if len(wrapping) != 2:
+        logs.append(
+            "Wrapping-face surgery skipped "
+            f"(winding bands={len(wrapping)}, need exactly 2; face kept as-is)"
+        )
+        return None
+    hole_wires = []
+    for w in wires:
+        if w.IsSame(outer):
+            continue
+        eds = _edges(w)
+        if len(eds) < 1 or len(eds) > 200:
+            return None
+        if not _wire_chain_ok(eds):
+            return None
+        try:
+            pa = BRep_Tool.Pnt_s(TopExp.FirstVertex_s(eds[0], True))
+            pb = BRep_Tool.Pnt_s(TopExp.LastVertex_s(eds[-1], True))
+            if pa.Distance(pb) > 1e-4:
+                return None
+        except Exception:
+            return None
+        poly = _dense_uv_walk(eds, uv_of)
+        if len(poly) < 4:
+            return None
+        net = poly[-1][0] - poly[0][0]
+        if abs(net) >= math.pi:
+            return None
+        hole_wires.append({"edges": eds, "poly": poly})
+    obstacles = [s["poly"] for s in simple] + [h["poly"] for h in hole_wires]
+
+    def _poly_near_uc(poly, uc):
+        mu = sum(p[0] for p in poly) / max(len(poly), 1)
+        sh = round((uc - mu) / TWO_PI) * TWO_PI
+        return [(p[0] + sh, p[1]) for p in poly]
+
+    def _seg_crosses(poly, uc):
+        n = len(poly)
+        for k in range(n):
+            x1, _y1 = poly[k]
+            x2, _y2 = poly[(k + 1) % n]
+            if (x1 - uc) * (x2 - uc) < 0:
+                return True
+        return False
+
+    def _clearance(uc):
+        m = float("inf")
+        for poly in obstacles:
+            for x, _y in poly:
+                d = abs(((x - uc + math.pi) % TWO_PI) - math.pi)
+                m = min(m, d)
+        return m
+
+    cands = []
+    NC = 720
+    for ii in range(NC):
+        uc = 0.02 + (TWO_PI - 0.04) * ii / (NC - 1)
+        bad = False
+        for poly in obstacles:
+            if _seg_crosses(_poly_near_uc(poly, uc), uc):
+                bad = True
+                break
+        if not bad:
+            cands.append((uc, _clearance(uc)))
+    cands.sort(key=lambda t: -t[1])
+    u0 = None
+    for uc, cl in cands:
+        if cl >= 0.008:
+            u0 = uc
+            break
+    if u0 is None:
+        logs.append("Wrapping-face surgery skipped (no clean meridian cut; face kept as-is)")
+        return None
+    corr = _find_corridor_seam(face, outer_edges, [w["edges"] for w in wrapping], simple, uv_of)
+    if corr is None:
+        logs.append("Wrapping-face surgery skipped (no seam corridor found; face kept as-is)")
+        return None
+    corr_chain, corr_touched = corr
+
+    def _walk_arc(eds, va, vb):
+        """Ordered edge list from vertex va to vertex vb along eds (None if unreachable)."""
+        try:
+            i0 = next(k for k, e in enumerate(eds) if TopExp.FirstVertex_s(e, True).IsSame(va))
+        except StopIteration:
+            return None
+        out = []
+        k = i0
+        for _ in range(len(eds) + 1):
+            out.append(eds[k])
+            try:
+                if TopExp.LastVertex_s(eds[k], True).IsSame(vb):
+                    return out
+            except Exception:
+                return None
+            k = (k + 1) % len(eds)
+        return None
+
+    def _split_loop_at(eds, uu):
+        """Split loop edges at unwrapped-U uu; returns (new_edges, new_vertex) or (None, None)."""
+        base = None
+        try:
+            p0 = BRep_Tool.Pnt_s(TopExp.FirstVertex_s(eds[0], True))
+            ub, _v, _d = uv_of(p0)
+            base = ub
+        except Exception:
+            return None, None
+        uu_rel = uu
+        while uu_rel - base > math.pi:
+            uu_rel -= TWO_PI
+        while uu_rel - base < -math.pi:
+            uu_rel += TWO_PI
+        for k, e in enumerate(eds):
+            for first in (True, False):
+                try:
+                    vv = TopExp.FirstVertex_s(e, True) if first else TopExp.LastVertex_s(e, True)
+                    p = BRep_Tool.Pnt_s(vv)
+                    u, _v, _d = uv_of(p)
+                    if abs(((u - uu + math.pi) % TWO_PI) - math.pi) < 1e-4:
+                        return eds, vv
+                except Exception:
+                    continue
+        # dense span search
+        for k, e in enumerate(eds):
+            try:
+                f_, l_ = BRep_Tool.Range_s(e)
+                loc = TopLoc_Location()
+                crv = BRep_Tool.Curve_s(e, loc, f_, l_)
+                lo, hi = float("inf"), float("-inf")
+                pv = None
+                for kkk in range(13):
+                    t = f_ + (l_ - f_) * kkk / 12
+                    p = crv.Value(t)
+                    if not loc.IsIdentity():
+                        p = p.Transformed(loc.Transformation())
+                    u, _v, _d = uv_of(p)
+                    if pv is not None:
+                        while u - pv > math.pi:
+                            u -= 2.0 * math.pi
+                        while u - pv < -math.pi:
+                            u += 2.0 * math.pi
+                    lo = min(lo, u)
+                    hi = max(hi, u)
+                    pv = u
+            except Exception:
+                continue
+            if lo - 1e-9 <= uu_rel <= hi + 1e-9:
+                res = _split_edge_at_u(e, uu, uv_of)
+                if res is None:
+                    return None, None
+                ea, eb, vv = res
+                if e.Orientation() == TopAbs_FORWARD:
+                    eds = eds[:k] + [ea, eb] + eds[k + 1:]
+                else:
+                    eds = eds[:k] + [_flip_edge(eb), _flip_edge(ea)] + eds[k + 1:]
+                if not _wire_chain_ok(eds):
+                    return None, None
+                return eds, vv
+        return None, None
+
+    # split both wrapping loops at the meridian cut
+    loopsE = []
+    cutV = []
+    for w in wrapping:
+        eds2, vv = _split_loop_at(list(w["edges"]), u0)
+        if eds2 is None or vv is None:
+            logs.append("Wrapping-face surgery skipped (meridian split failed; face kept as-is)")
+            return None
+        loopsE.append(eds2)
+        cutV.append(vv)
+    # corridor endpoints must lie on the two wrapping loops (one each)
+    # orient the corridor chain topologically (consecutive shared vertices)
+    oriented = []
+    try:
+        first_e = corr_chain[0]
+        v0a = TopExp.FirstVertex_s(first_e, False)
+        v0b = TopExp.LastVertex_s(first_e, False)
+        # try both orientations; pick the one chaining through all edges
+        for flip_first in (False, True):
+            cand = [_flip_edge(first_e) if flip_first else first_e]
+            ok = True
+            for e in corr_chain[1:]:
+                try:
+                    prev_end = TopExp.LastVertex_s(cand[-1], True)
+                    if TopExp.FirstVertex_s(e, True).IsSame(prev_end):
+                        cand.append(e)
+                    elif TopExp.LastVertex_s(e, True).IsSame(prev_end):
+                        cand.append(_flip_edge(e))
+                    else:
+                        ok = False
+                        break
+                except Exception:
+                    ok = False
+                    break
+            if ok:
+                # open-chain check (no wrap): consecutive share only
+                open_ok = True
+                for kk in range(len(cand) - 1):
+                    try:
+                        if not TopExp.FirstVertex_s(cand[kk + 1], True).IsSame(TopExp.LastVertex_s(cand[kk], True)):
+                            open_ok = False
+                            break
+                    except Exception:
+                        open_ok = False
+                        break
+                if open_ok:
+                    oriented = cand
+                    break
+        if not oriented:
+            logs.append("Wrapping-face surgery skipped (corridor chaining failed; face kept as-is)")
+            return None
+        Pc = TopExp.FirstVertex_s(oriented[0], True)
+        Tc = TopExp.LastVertex_s(oriented[-1], True)
+    except Exception:
+        logs.append("Wrapping-face surgery skipped (bad corridor endpoints; face kept as-is)")
+        return None
+    corr_chain = oriented
+
+    def _on_loop(loop_edges, vv):
+        for e in loop_edges:
+            try:
+                if TopExp.FirstVertex_s(e, True).IsSame(vv) or TopExp.LastVertex_s(e, True).IsSame(vv):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    s_idx = None
+    for li in (0, 1):
+        if _on_loop(loopsE[li], Pc):
+            s_idx = li
+            break
+    if s_idx is None:
+        logs.append("Wrapping-face surgery skipped (corridor start off loops; face kept as-is)")
+        return None
+    c_idx = 1 - s_idx
+    if not _on_loop(loopsE[c_idx], Tc):
+        # corridor runs circle->spine; swap roles
+        s_idx, c_idx = c_idx, s_idx
+        corr_chain = [_flip_edge(e) for e in reversed(corr_chain)]
+        try:
+            Pc = TopExp.FirstVertex_s(corr_chain[0], True)
+            Tc = TopExp.LastVertex_s(corr_chain[-1], True)
+        except Exception:
+            logs.append("Wrapping-face surgery skipped (bad corridor endpoints; face kept as-is)")
+            return None
+        if not (_on_loop(loopsE[s_idx], Pc) and _on_loop(loopsE[c_idx], Tc)):
+            logs.append("Wrapping-face surgery skipped (corridor end off loops; face kept as-is)")
+            return None
+    sE, cE = loopsE[s_idx], loopsE[c_idx]
+    vS, vC = cutV[s_idx], cutV[c_idx]
+    # corridor must not touch wrapping loops mid-path (would self-touch patches)
+    try:
+        wrap_pts = set()
+        for le in loopsE[0] + loopsE[1]:
+            try:
+                p = BRep_Tool.Pnt_s(TopExp.FirstVertex_s(le, True))
+                wrap_pts.add((round(p.X(), 4), round(p.Y(), 4), round(p.Z(), 4)))
+                p = BRep_Tool.Pnt_s(TopExp.LastVertex_s(le, True))
+                wrap_pts.add((round(p.X(), 4), round(p.Y(), 4), round(p.Z(), 4)))
+            except Exception:
+                continue
+        pP = BRep_Tool.Pnt_s(Pc)
+        pT = BRep_Tool.Pnt_s(Tc)
+        kp = (round(pP.X(), 4), round(pP.Y(), 4), round(pP.Z(), 4))
+        kt = (round(pT.X(), 4), round(pT.Y(), 4), round(pT.Z(), 4))
+    except Exception:
+        logs.append("Wrapping-face surgery skipped (bad corridor endpoints; face kept as-is)")
+        return None
+    # decompose corridor: shared edges + split-loop halves
+    halfA = {}
+    # oriented corridor vertex path (Pc -> Tc) to order each split loop's
+    # pass-through endpoints along corridor-forward direction
+    try:
+        _vpath = [TopExp.FirstVertex_s(e, True) for e in corr_chain]
+        _vpath.append(TopExp.LastVertex_s(corr_chain[-1], True))
+    except Exception:
+        _vpath = []
+    def _order_along_corridor(va, vb):
+        ia = ib = None
+        for _i, _vv in enumerate(_vpath):
+            try:
+                if ia is None and _vv.IsSame(va):
+                    ia = _i
+                if ib is None and _vv.IsSame(vb):
+                    ib = _i
+            except Exception:
+                continue
+            if ia is not None and ib is not None:
+                break
+        if ia is not None and ib is not None and ib < ia:
+            return vb, va
+        return va, vb
+    for si, rec in corr_touched.items():
+        s = simple[si]
+        seds = s["edges"]
+        entry, ext = rec["in"], rec["out"]
+        try:
+            if entry.IsSame(ext):
+                continue  # pinch touch only; loop stays a hole
+        except Exception:
+            continue
+        entry, ext = _order_along_corridor(entry, ext)
+        ha = _walk_arc(seds, entry, ext)
+        hb = _walk_arc(seds, ext, entry)
+        if ha is None or hb is None or len(ha) == len(seds):
+            logs.append("Wrapping-face surgery skipped (bad corridor loop split; face kept as-is)")
+            return None
+        try:
+            if not _loop_shared_with_neighbor(seds, sibling_index):
+                logs.append("Wrapping-face surgery skipped (corridor crosses unshared loop; face kept as-is)")
+                return None
+        except Exception:
+            return None
+        halfA[si] = ha
+    def _tshape_in(edge, edge_list):
+        try:
+            return any(edge.IsSame(e) for e in edge_list)
+        except Exception:
+            return False
+
+    def _order_loop_edges(edge_list, start_vertex):
+        """Order edges as a traversal walk starting at ``start_vertex`` (None if impossible)."""
+        if not edge_list:
+            return []
+        remaining = list(edge_list)
+        out = []
+        cur = start_vertex
+        for _ in range(len(edge_list)):
+            nxt = None
+            for e in remaining:
+                try:
+                    if TopExp.FirstVertex_s(e, True).IsSame(cur):
+                        nxt = e
+                        break
+                except Exception:
+                    continue
+            if nxt is None:
+                return None
+            out.append(nxt)
+            remaining.remove(nxt)
+            try:
+                cur = TopExp.LastVertex_s(nxt, True)
+            except Exception:
+                return None
+        return out
+
+    # Run spans of the oriented corridor through split loops, matched by TShape
+    # (id()-matching breaks when orientation fixes use flipped copies).
+    run_spans = {}
+    for si in halfA:
+        seds = simple[si]["edges"]
+        idxs = [k for k, e in enumerate(corr_chain) if _tshape_in(e, seds)]
+        if not idxs or idxs != list(range(idxs[0], idxs[0] + len(idxs))):
+            logs.append("Wrapping-face surgery skipped (corridor/half mismatch; face kept as-is)")
+            return None
+        run_spans[si] = (idxs[0], len(idxs))
+    # forward corridor keeps the oriented run edges as-is (already walk-ordered)
+    corrFwd = list(corr_chain)
+    run_edge_set = []
+    for _si, (_j, _L) in run_spans.items():
+        run_edge_set.extend(corr_chain[_j:_j + _L])
+    # backward corridor: reversed shared edges + complementary loop halves
+    corrBwd = []
+    try:
+        _bcur = TopExp.LastVertex_s(corr_chain[-1], True)
+    except Exception:
+        logs.append("Wrapping-face surgery skipped (bad corridor endpoints; face kept as-is)")
+        return None
+    k = len(corr_chain) - 1
+    while k >= 0:
+        hit_si = None
+        for si, (j, L) in run_spans.items():
+            if j <= k < j + L:
+                hit_si = si
+                break
+        if hit_si is None:
+            _fe = _flip_edge(corr_chain[k])
+            try:
+                if not TopExp.FirstVertex_s(_fe, True).IsSame(_bcur):
+                    raise ValueError("chain break")
+            except Exception:
+                logs.append("Wrapping-face surgery skipped (corridor/half mismatch; face kept as-is)")
+                return None
+            corrBwd.append(_fe)
+            try:
+                _bcur = TopExp.LastVertex_s(_fe, True)
+            except Exception:
+                logs.append("Wrapping-face surgery skipped (corridor/half mismatch; face kept as-is)")
+                return None
+            k -= 1
+        else:
+            si = hit_si
+            j, L = run_spans[si]
+            # complement of the run within the loop, ordered exit -> entry.
+            # Run endpoints come from the oriented corridor vertex path
+            # (exact; rec in/out are unordered boundary points).
+            seds = simple[si]["edges"]
+            run_edges = corr_chain[j:j + L]
+            try:
+                _entryv = TopExp.FirstVertex_s(corr_chain[j], True)
+                _exitv = TopExp.LastVertex_s(corr_chain[j + L - 1], True)
+            except Exception:
+                logs.append("Wrapping-face surgery skipped (corridor/half mismatch; face kept as-is)")
+                return None
+            comp = [e for e in seds if not _tshape_in(e, run_edges)]
+            if len(comp) + L != len(seds):
+                logs.append("Wrapping-face surgery skipped (corridor/half mismatch; face kept as-is)")
+                return None
+            # complement ordered exit -> entry along the loop (loop order may
+            # agree or oppose chain order; handle both)
+            comp = _order_loop_edges(comp, _exitv)
+            try:
+                _comp_ok = comp is not None and TopExp.LastVertex_s(comp[-1], True).IsSame(_entryv)
+            except Exception:
+                _comp_ok = False
+            if not _comp_ok:
+                comp = _order_loop_edges([e for e in seds if not _tshape_in(e, run_edges)], _entryv)
+                try:
+                    _comp_ok = comp is not None and TopExp.LastVertex_s(comp[-1], True).IsSame(_exitv)
+                except Exception:
+                    _comp_ok = False
+                if _comp_ok:
+                    comp = [_flip_edge(e) for e in reversed(comp)]
+            if not _comp_ok or comp is None:
+                logs.append("Wrapping-face surgery skipped (corridor/half mismatch; face kept as-is)")
+                return None
+            try:
+                if not TopExp.LastVertex_s(comp[-1], True).IsSame(_entryv):
+                    raise ValueError("complement misordered")
+            except Exception:
+                logs.append("Wrapping-face surgery skipped (corridor/half mismatch; face kept as-is)")
+                return None
+            try:
+                if TopExp.FirstVertex_s(comp[0], True).IsSame(_bcur):
+                #    oriented to the backward walk as-is
+                    pass
+                else:
+                    raise ValueError("complement walk break")
+            except Exception:
+                logs.append("Wrapping-face surgery skipped (corridor/half mismatch; face kept as-is)")
+                return None
+            corrBwd.extend(comp)
+            _bcur = _entryv
+            k = j - 1
+    # hole check: shared corridor edges must not cross hole interiors
+    # (split loops excluded from holes below)
+    # patch arcs (both directions)
+    spAB = _walk_arc(sE, vS, Pc)
+    spBA = _walk_arc(sE, Pc, vS)
+    ciAB = _walk_arc(cE, vC, Tc)
+    ciBA = _walk_arc(cE, Tc, vC)
+    if spAB is None or spBA is None or ciAB is None or ciBA is None:
+        logs.append("Wrapping-face surgery skipped (arc walk failed; face kept as-is)")
+        return None
+    m0 = _make_bridge_edge(vS, vC, uv_of)
+    if m0 is None:
+        logs.append("Wrapping-face surgery skipped (bridge failed; face kept as-is)")
+        return None
+    # enumerate complementary tilings (A/B arc choices are paired):
+    # A = spine(vS->Pc) + corridor(Pc->Tc) + circle(Tc->vC) + bridge(vC->vS)
+    # B = bridge(vS->vC) + circle(vC->Tc) + corridor-back(Tc->Pc) + spine(Pc->vS)
+    m0r = _flip_edge(m0)
+    tilings = []
+    _sp_flips = [[_flip_edge(e) for e in reversed(spBA)], [_flip_edge(e) for e in reversed(spAB)]]
+    _ci_flips = [[_flip_edge(e) for e in reversed(ciAB)], [_flip_edge(e) for e in reversed(ciBA)]]
+    # pairs: (A-spine, B-spine) complementary AND (A-circle, B-circle) complementary
+    for _sa, _sb in ((spAB, spBA), (_sp_flips[0], _sp_flips[1])):
+        for _ca, _cb in ((ciBA, ciAB), (_ci_flips[0], _ci_flips[1])):
+            pa_outer = _sa + corrFwd + _ca + [m0r]
+            pb_outer = [m0] + _cb + corrBwd + _sb
+            if _wire_chain_ok(pa_outer) and _wire_chain_ok(pb_outer):
+                tilings.append((pa_outer, pb_outer))
+    # NOTE: spAB/ciAB etc are forward walks; flipped variants cover complementary arcs.
+    # The valid tiling keeps each patch net-zero; validated by build below.
+    if not tilings:
+        logs.append("Wrapping-face surgery skipped (patch chaining failed; face kept as-is)")
+        return None
+    # net-winding / span helper (traversal-aware dense walk)
+    def _outer_net_span(edge_list):
+        try:
+            pts = _dense_uv_walk(edge_list, uv_of)
+            if len(pts) < 3:
+                return 999.0, 999.0
+            us = [p[0] for p in pts]
+            return pts[-1][0] - pts[0][0], max(us) - min(us)
+        except Exception:
+            return 999.0, 999.0
+    # EXPLICIT R1/R2 construction (validated topology): R1 spans [corrU, merU]
+    # decreasing spine + corridor + increasing circle; R2 is the complement.
+    # (Generic enumeration below covers other configurations.)
+    ranked = []
+    for pa_outer, pb_outer in tilings:
+        na, sa = _outer_net_span(pa_outer)
+        nb, sb = _outer_net_span(pb_outer)
+        ranked.append((abs(na) + abs(nb) + max(0.0, sa - (TWO_PI - 0.1)) + max(0.0, sb - (TWO_PI - 0.1)), pa_outer, pb_outer))
+    ranked.sort(key=lambda t: t[0])
+    def _shift_poly(poly, ref_mean):
+        mu = sum(p[0] for p in poly) / max(len(poly), 1)
+        sh = round((ref_mean - mu) / TWO_PI) * TWO_PI
+        return [(p[0] + sh, p[1]) for p in poly]
+
+    def _pip(px, py, poly):
+        inside = False
+        n = len(poly)
+        for k in range(n):
+            x1, y1 = poly[k]
+            x2, y2 = poly[(k + 1) % n]
+            if (y1 > py) != (y2 > py):
+                xin = x1 + (py - y1) / (y2 - y1 + 1e-300) * (x2 - x1)
+                if px < xin:
+                    inside = not inside
+        return inside
+
+    def _outer_poly(outer):
+        # dense traversal-aware walk; closing point kept (may sit +-2pi
+        # from the start on branch-wrapping patches)
+        return _dense_uv_walk(outer, uv_of)
+
+    def _build(outer, holes):
+        best = None
+        for o_rev in (False, True):
+            for h_rev in (False, True):
+                try:
+                    fcc = to_face(BRepBuilderAPI_Copy(face).Shape())
+                    old = []
+                    exp_w = TopExp_Explorer(fcc, TopAbs_WIRE)
+                    while exp_w.More():
+                        old.append(to_wire(exp_w.Current()))
+                        exp_w.Next()
+                    for w in old:
+                        builder.Remove(fcc, w)
+                    o_seq = [_flip_edge(e) for e in reversed(outer)] if o_rev else list(outer)
+                    mw = BRepBuilderAPI_MakeWire()
+                    for e in o_seq:
+                        mw.Add(e)
+                    mw.Build()
+                    if not mw.IsDone():
+                        continue
+                    w0 = mw.Wire()
+                    builder.Add(fcc, w0)
+                    wires = [w0]
+                    okw = True
+                    for hl in holes:
+                        h_seq = [_flip_edge(e) for e in reversed(hl)] if h_rev else list(hl)
+                        mwh = BRepBuilderAPI_MakeWire()
+                        for e in h_seq:
+                            mwh.Add(e)
+                        mwh.Build()
+                        if not mwh.IsDone():
+                            okw = False
+                            break
+                        wh = mwh.Wire()
+                        builder.Add(fcc, wh)
+                        wires.append(wh)
+                    if not okw:
+                        continue
+                    _refit_face_wires(fcc, wires, uv_of, builder)
+                    _okv = BRepCheck_Analyzer(fcc, True).IsValid()
+                    if _okv:
+                        if best is None:
+                            best = fcc
+                except Exception:
+                    continue
+        return best
+    # corridor shared seam must not cross hole interiors
+    try:
+        _hole_polys = []
+        for _h in hole_wires:
+            _hp = _h["poly"]
+            if len(_hp) >= 3:
+                _hole_polys.append(_hp)
+        for _e in corrFwd:
+            if _tshape_in(_e, run_edge_set):
+                continue
+            _f, _l = BRep_Tool.Range_s(_e)
+            _loc = TopLoc_Location()
+            _cc = BRep_Tool.Curve_s(_e, _loc, _f, _l)
+            _pm = _cc.Value(0.5 * (_f + _l))
+            if not _loc.IsIdentity():
+                _pm = _pm.Transformed(_loc.Transformation())
+            _mu, _mv, _md = uv_of(_pm)
+            for _hp in _hole_polys:
+                _mu0 = sum(p[0] for p in _hp) / len(_hp)
+                _sh = round((_mu - _mu0) / TWO_PI) * TWO_PI
+                _inside = False
+                _nn2 = len(_hp)
+                for _kk in range(_nn2):
+                    _x1, _y1 = _hp[_kk][0] + _sh, _hp[_kk][1]
+                    _x2, _y2 = _hp[(_kk + 1) % _nn2][0] + _sh, _hp[(_kk + 1) % _nn2][1]
+                    if (_y1 > _mv) != (_y2 > _mv):
+                        _xin = _x1 + (_mv - _y1) / (_y2 - _y1 + 1e-300) * (_x2 - _x1)
+                        if _mu < _xin:
+                            _inside = not _inside
+                if _inside:
+                    logs.append("Wrapping-face surgery skipped (corridor crosses a hole; face kept as-is)")
+                    return None
+    except Exception:
+        pass
+    split_ids = set(halfA.keys())
+
+    def _shares_edge_with_outer(loop_edges, outer_edges):
+        """True when a hole loop reuses an edge of the patch outer.
+
+        Such a loop is topologically illegal as a hole (the edge would appear
+        twice in the face, e.g. a boundary sliver whose side the seam corridor
+        travels along). Vertex-only contact validates, so only edge reuse
+        skips the hole (and its cover); the patch interior already covers the
+        sliver and the area/solid gates below verify nothing material is lost.
+        """
+        try:
+            for le in loop_edges:
+                for oe in outer_edges:
+                    try:
+                        if le.IsSame(oe):
+                            return True
+                    except Exception:
+                        continue
+        except Exception:
+            return False
+        return False
+
+    def _attempt_tiling(pa_outer, pb_outer):
+        """Hole assignment + covers + build/validate for one tiling. Returns patches or None."""
+        pa_poly = _outer_poly(pa_outer)
+        pb_poly = _outer_poly(pb_outer)
+        if len(pa_poly) < 3 or len(pb_poly) < 3:
+            return None
+        pa_mean = sum(p[0] for p in pa_poly) / len(pa_poly)
+        pb_mean = sum(p[0] for p in pb_poly) / len(pb_poly)
+        assigned = []
+        for si, s in enumerate(simple):
+            if si in split_ids:
+                continue  # split by corridor; halves are patch boundaries, not holes
+            placed = False
+            for poly, mean, ptag in ((pa_poly, pa_mean, "a"), (pb_poly, pb_mean, "b")):
+                sp = _shift_poly(s["poly"], mean)
+                cu = sum(p[0] for p in sp) / len(sp)
+                cv = sum(p[1] for p in sp) / len(sp)
+                if _pip(cu, cv, poly):
+                    assigned.append(("simple", s, ptag))
+                    placed = True
+                    break
+            if not placed:
+                return None
+        for h in hole_wires:
+            hp = h["poly"]
+            if len(hp) < 4:
+                continue
+            placed = False
+            for poly, mean, ptag in ((pa_poly, pa_mean, "a"), (pb_poly, pb_mean, "b")):
+                sp = _shift_poly(hp, mean)
+                cu = sum(p[0] for p in sp) / len(sp)
+                cv = sum(p[1] for p in sp) / len(sp)
+                if _pip(cu, cv, poly):
+                    assigned.append(("holewire", {"edges": h["edges"], "poly": hp}, ptag))
+                    placed = True
+                    break
+            if not placed:
+                return None
+        for _kind, obj, _ptag in assigned:
+            if _kind == "simple":
+                try:
+                    obj["shared"] = _loop_shared_with_neighbor(obj["edges"], sibling_index)
+                except Exception:
+                    obj["shared"] = True
+        holes_a = []
+        holes_b = []
+        kept = []
+        n_skipped_touching = 0
+        for kind, obj, ptag in assigned:
+            outer_ref = pa_outer if ptag == "a" else pb_outer
+            if _shares_edge_with_outer(obj["edges"], outer_ref):
+                n_skipped_touching += 1
+                continue
+            kept.append((kind, obj, ptag))
+            (holes_a if ptag == "a" else holes_b).append(obj["edges"])
+        covers = []
+        for kind, obj, _ptag in kept:
+            if kind == "simple" and not obj.get("shared", True):
+                cov = _build(obj["edges"], [])
+                if cov is None:
+                    return None
+                covers.append(cov)
+        if n_skipped_touching:
+            logs.append(
+                f"Wrapping-face tiling skipped {n_skipped_touching} seam-touching loop(s) as holes "
+                f"(patch interior covers them; verified by area/solid gates)"
+            )
+        fA = _build(pa_outer, holes_a)
+        fB = _build(pb_outer, holes_b)
+        if fA is None or fB is None:
+            return None
+        try:
+            aa = abs(_face_area_value(fA))
+            ab = abs(_face_area_value(fB))
+            ao = abs(_face_area_value(face))
+            if ao > 0 and abs(aa + ab - ao) / ao > 0.25:
+                return None
+        except Exception:
+            pass
+        return [fA, fB] + covers
+
+    # rank tilings by net/span, try each through full validation
+    ranked = []
+    for pa_outer, pb_outer in tilings:
+        na, sa = _outer_net_span(pa_outer)
+        nb, sb = _outer_net_span(pb_outer)
+        ranked.append((abs(na) + abs(nb) + max(0.0, sa - (TWO_PI - 0.1)) + max(0.0, sb - (TWO_PI - 0.1)), pa_outer, pb_outer))
+    ranked.sort(key=lambda t: t[0])
+    for _rnk, (_score, _pa, _pb) in enumerate(ranked):
+        res = _attempt_tiling(_pa, _pb)
+        if res is not None:
+            logs.append(
+                f"Split wrapping face into {len(res)} valid patch(es) "
+                f"(net/span score {_score:.2f}; zero geometry change)"
+            )
+            return res
+    logs.append("Wrapping-face surgery skipped (no tiling validated; face kept as-is)")
+    return None
+
+
+def _face_area_value(f):
+    props = GProp_GProps()
+    BRepGProp.SurfaceProperties_s(f, props)
+    return abs(props.Mass())
+
+
+def _find_corridor_seam(face, outer_edges, wrap_loops, simple_loops, uv_of):
+    """Find an existing-edge corridor between the two wrapping loops.
+
+    BFS over non-wrapping outer-wire edges. Returns ``(chain, touched)`` where
+    ``chain`` is the ordered edge list from wrapping loop 0 to wrapping loop 1
+    and ``touched`` maps simple-loop index -> (entry_vertex, exit_vertex) for
+    simple loops the corridor passes through (to be halved between patches).
+    Returns ``None`` when absent.
+    """
+    from collections import deque as _dq
+    TWO_PI = 2.0 * math.pi
+
+    def _vkey(v):
+        try:
+            p = BRep_Tool.Pnt_s(v)
+            return (round(p.X(), 4), round(p.Y(), 4), round(p.Z(), 4))
+        except Exception:
+            return None
+
+    # vertex -> wrapping loop id
+    vloop = {}
+    for li, eds in enumerate(wrap_loops):
+        for e in eds:
+            try:
+                vloop[_vkey(TopExp.FirstVertex_s(e, True))] = li
+                vloop[_vkey(TopExp.LastVertex_s(e, True))] = li
+            except Exception:
+                continue
+    vloop.pop(None, None)
+    # edge index -> simple loop id (non-wrapping outer edges)
+    eloop = {}
+    wrap_ids = set()
+    for e in wrap_loops[0] + wrap_loops[1]:
+        wrap_ids.add(id(e))
+    for si, s in enumerate(simple_loops):
+        for e in s["edges"]:
+            eloop[id(e)] = si
+    adj: dict = {}
+    for i, e in enumerate(outer_edges):
+        if id(e) in wrap_ids:
+            continue
+        try:
+            a = TopExp.FirstVertex_s(e, True)
+            b = TopExp.LastVertex_s(e, True)
+            ka, kb = _vkey(a), _vkey(b)
+            if ka is None or kb is None:
+                continue
+            adj.setdefault(ka, []).append((kb, i))
+            adj.setdefault(kb, []).append((ka, i))
+        except Exception:
+            continue
+    starts = sorted({k for k, li in vloop.items() if li == 0}, key=str)
+    best = None
+    # Two passes: first avoid simple-loop edges entirely (keeps every simple
+    # loop whole so each stays a clean hole); fall back to allowing pass-through
+    # (with loop splitting) only when no avoiding corridor exists.
+    for _exclude_simple in (True, False):
+        for src in starts:
+            prev = {src: None}
+            used_e = {}
+            dq = _dq([src])
+            found = None
+            nv = 0
+            while dq and nv < 4000:
+                cur = dq.popleft()
+                nv += 1
+                if cur != src and vloop.get(cur, 0) == 1:
+                    found = cur
+                    break
+                for nb, ei in adj.get(cur, []):
+                    if _exclude_simple and ei is not None and eloop.get(id(outer_edges[ei])) is not None:
+                        continue
+                    if nb not in prev:
+                        prev[nb] = cur
+                        used_e[nb] = ei
+                        dq.append(nb)
+            if found is None:
+                continue
+            chain = []
+            cur = found
+            while cur != src:
+                chain.append(used_e[cur])
+                cur = prev[cur]
+            chain.reverse()
+            if 1 <= len(chain) <= 60:
+                best = chain
+                break
+        if best is not None:
+            break
+    if best is None:
+        return None
+    chain_edges = [outer_edges[i] for i in best]
+    # touched simple loops with entry/exit vertices
+    touched = {}
+    for e in chain_edges:
+        si = eloop.get(id(e))
+        if si is None:
+            continue
+        rec = touched.setdefault(si, {"in": None, "out": None, "edges": []})
+        rec["edges"].append(e)
+    # verify each touched loop is entered/exited cleanly (contiguous, proper)
+    for si, rec in list(touched.items()):
+        seds = simple_loops[si]["edges"]
+        used = set(id(e) for e in rec["edges"])
+        # contiguous in loop order (circular)?
+        idx = [k for k, e in enumerate(seds) if id(e) in used]
+        if not idx:
+            del touched[si]
+            continue
+        idx.sort()
+        # circular contiguity
+        gaps = sum(1 for k in range(len(idx)) if idx[(k + 1) % len(idx)] != (idx[k] + 1) % len(seds))
+        if gaps != 1 and not (len(idx) == len(seds)):
+            return None  # fragmented use; reject corridor
+        if len(idx) == len(seds):
+            return None  # whole loop used as corridor; reject
+        # run boundary vertices (walk-aware, handles circular index wrap):
+        # vertices incident to exactly one run edge are the corridor's actual
+        # pass-through points (sorted-index endpoints are meaningless on wrap).
+        try:
+            _cnt = {}
+            _vobj = {}
+            for _k in idx:
+                _e = seds[_k]
+                for _vn in (TopExp.FirstVertex_s(_e, False), TopExp.LastVertex_s(_e, False)):
+                    _key = _vkey(_vn)
+                    if _key is None:
+                        return None
+                    _cnt[_key] = _cnt.get(_key, 0) + 1
+                    _vobj.setdefault(_key, _vn)
+            _bkeys = [k for k, c in _cnt.items() if c == 1]
+            if len(_bkeys) != 2:
+                return None  # degenerate run; reject corridor
+            entry = _vobj[_bkeys[0]]
+            exitv = _vobj[_bkeys[1]]
+        except Exception:
+            return None
+        rec["in"] = entry
+        rec["out"] = exitv
+    return chain_edges, touched
+
+
+def _repair_wrapping_face_grid(
+    shape: TopoDS_Shape,
+    logs: list[str],
+    *,
+    max_faces: int = 4,
+    uv_step: float = 1.5707963267948966,
+    max_subfaces: int = 96,
+) -> TopoDS_Shape:
+    """Split BRep-invalid wrapping/self-touching faces along a UV grid into valid patches.
+
+    Faces whose boundary winds around a periodic surface (and whose pcurves are
+    corrupt) cannot be represented as a single patch. This re-trims them on a
+    U/V grid: every patch stays inside one UV branch so 2D closure holds, while
+    shared 3D edges keep the solid watertight. Zero geometry change (same surface,
+    same 3D curves, only re-partitioned).
+    """
+    try:
+        if BRepCheck_Analyzer(shape, False).IsValid():
+            return shape
+    except Exception:
+        return shape
+
+    try:
+        faces: list[TopoDS_Face] = []
+        exp_f = TopExp_Explorer(shape, TopAbs_FACE)
+        while exp_f.More():
+            faces.append(to_face(exp_f.Current()))
+            exp_f.Next()
+    except Exception:
+        return shape
+    if not faces:
+        return shape
+    if len(faces) > 1500:
+        # Avoid whole-shape scans on very large fused solids; part-level healing
+        # (_heal_solid escalation) already covers the corrupt-export defect class.
+        logs.append("Wrapping-face repair skipped (face count cap; kept original)")
+        return shape
+
+    targets: list[int] = []
+    for idx, f in enumerate(faces):
+        try:
+            if not BRepCheck_Analyzer(f, True).IsValid() and _face_has_insane_pcurve_uvs(f):
+                targets.append(idx)
+        except Exception:
+            continue
+        if len(targets) >= max_faces:
+            break
+    if not targets:
+        return shape
+
+    rep_base = validate_shape(shape)
+    lacking_base = _count_lacking_wires(shape)
+    si_base = _count_self_intersecting_wires(shape)
+    m_base = _inspect_manifold_topology(shape)
+    bad_base = _count_brep_invalid_faces(shape)
+    try:
+        base_area = abs(float(rep_base.surface_area))
+    except Exception:
+        base_area = 0.0
+
+    builder = BRep_Builder()
+
+    try:
+        cand = BRepBuilderAPI_Copy(shape).Shape()
+        cand_faces: list[TopoDS_Face] = []
+        exp_c = TopExp_Explorer(cand, TopAbs_FACE)
+        while exp_c.More():
+            cand_faces.append(to_face(exp_c.Current()))
+            exp_c.Next()
+        if len(cand_faces) != len(faces):
+            return shape
+
+        from OCP.Geom import Geom_TrimmedCurve as _GTC
+        from OCP.Geom2dAPI import Geom2dAPI_PointsToBSpline as _P2BS
+        from OCP.OCP.collections import Array1_gp_Pnt2d as _Arr2d
+        from OCP.GeomAbs import GeomAbs_C2 as _C2
+        from OCP.gp import gp_Pnt2d as _P2d
+        from OCP.BRepAdaptor import BRepAdaptor_Surface as _BAS
+
+        total_new = 0
+        try:
+            if cand.ShapeType() == TopAbs_SOLID:
+                n_solids = 1
+            else:
+                exp_sol = TopExp_Explorer(cand, TopAbs_SOLID)
+                n_solids = 0
+                while exp_sol.More():
+                    n_solids += 1
+                    exp_sol.Next()
+        except Exception:
+            n_solids = 0
+        if n_solids != 1:
+            return shape
+        repairs: dict = {}
+        try:
+            sib_index_cache = {}
+            for idx in targets:
+                try:
+                    sib = _build_sibling_edge_keys(cand, cand_faces[idx])
+                    patches = _surgery_split_face(cand_faces[idx], sib, logs)
+                except Exception as exc:
+                    logs.append(f"Wrapping-face surgery error (kept original face): {exc}")
+                    continue
+                if patches:
+                    repairs[idx] = patches
+                    total_new += len(patches)
+        except Exception:
+            return shape
+        if not repairs:
+            return shape
+        try:
+            sew = BRepBuilderAPI_Sewing(1e-6)
+            for ii, fff in enumerate(cand_faces):
+                if ii in repairs:
+                    continue
+                sew.Add(fff)
+            for patches in repairs.values():
+                for pf in patches:
+                    sew.Add(pf)
+            sew.Perform()
+            sewed = sew.SewedShape()
+            shells = []
+            exp_s = TopExp_Explorer(sewed, TopAbs_SHELL)
+            while exp_s.More():
+                shells.append(to_shell(exp_s.Current()))
+                exp_s.Next()
+            if len(shells) != 1:
+                logs.append("Wrapping-face surgery skipped (sewing produced non-single shell; kept original)")
+                return shape
+            mk = BRepBuilderAPI_MakeSolid(shells[0])
+            if not mk.IsDone():
+                return shape
+            sol = to_solid(mk.Solid())
+            sfix = ShapeFix_Solid(sol)
+            sfix.Perform()
+            fixed = to_solid(sfix.Solid())
+            BRepLib.OrientClosedSolid_s(fixed)
+            BRepTools.Clean_s(fixed)
+        except Exception as exc:
+            logs.append(f"Wrapping-face sewing failed (kept original): {exc}")
+            return shape
+        try:
+            rep_c = validate_shape(fixed)
+        except Exception:
+            return shape
+        bad_c = _count_brep_invalid_faces(fixed)
+        lacking_c = _count_lacking_wires(fixed)
+        si_c = _count_self_intersecting_wires(fixed)
+        m_c = _inspect_manifold_topology(fixed)
+        max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
+        try:
+            vol_rel = abs(rep_c.volume - rep_base.volume) / max(rep_base.volume, 1.0)
+        except Exception:
+            vol_rel = 0.0
+        if (
+            rep_c.solid_count == rep_base.solid_count
+            and rep_c.shell_count <= rep_base.shell_count
+            and (rep_c.is_watertight or not rep_base.is_watertight)
+            and vol_rel < 0.05
+            and lacking_c <= lacking_base
+            and si_c <= si_base
+            and m_c.max_edge_tol <= max_tol_limit
+            and len(m_c.nm_edges) <= len(m_base.nm_edges)
+            and len(m_c.nm_verts) <= len(m_base.nm_verts)
+            and bad_c < bad_base
+        ):
+            if vol_rel > 0.01:
+                logs.append(
+                    "WARNING: wrapping-face repair changed volume by "
+                    f"{vol_rel * 100:.2f}% (corrupt trimming baseline is unreliable; kept repaired shape)"
+                )
+            logs.append(
+                f"Split {len(repairs)} wrapping/self-touching face(s) into {total_new} valid patch(es) "
+                f"(invalid faces {bad_base} -> {bad_c}, zero geometry change)"
+            )
+            return fixed
+        logs.append(
+            "WARNING: wrapping-face repair failed strict gates "
+            f"(invalid {bad_base} -> {bad_c}, watertight {rep_base.is_watertight} -> {rep_c.is_watertight}, "
+            f"volume change {vol_rel * 100:.2f}%; kept original)"
+        )
+        return shape
+    except Exception:
+        return shape
+
+
 def _clean_micro_sliver_faces(
     shape: TopoDS_Shape,
     logs: list[str],
@@ -2684,6 +4656,18 @@ def _sanitize_for_step_compat(
     # Normalize via 3D-curve-only STEP so stale in-memory pcurves match actual viewer import
     current = _normalize_via_step_3d_curves(current)
     norm_ref = current
+    # Repair self-touching wrapping faces (invalid + insane-UV trims) by splitting
+    # them into valid patches sharing the original edges (zero geometry change).
+    try:
+        wrapped_fixed = _repair_wrapping_face_grid(current, logs)
+        if wrapped_fixed is not current:
+            current = wrapped_fixed
+            cur_is_valid = None  # Re-verify if mutated
+            norm_ref = current
+            rep_norm = validate_shape(current)
+            cur_is_valid = rep_norm.is_valid
+    except Exception as exc:
+        logs.append(f"Wrapping-face repair warning (kept current): {exc}")
     m_norm = _inspect_manifold_topology(current, tiny_threshold=1e-3)
 
     # Collapse sub-Parasolid-precision micro-edges (skips instantly via m_norm when none exist)

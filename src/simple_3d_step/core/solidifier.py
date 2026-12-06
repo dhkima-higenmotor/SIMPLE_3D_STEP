@@ -82,6 +82,8 @@ from simple_3d_step.core.step_healing import (
     _normalize_via_step_3d_curves,
     _purge_final_closed_void_shells,
     _remove_closed_void_shells,
+    _reproject_insane_face_pcurves,
+    _repair_wrapping_face_grid,
     _sanitize_for_step_compat,
     _split_tangent_pinch_wire_faces,
     _split_thin_two_edge_lenses,
@@ -103,7 +105,11 @@ from simple_3d_step.models import (
 )
 
 
-def _heal_solid(shape: TopoDS_Shape) -> Optional[TopoDS_Solid]:
+def _heal_solid(
+    shape: TopoDS_Shape,
+    logs: Optional[list[str]] = None,
+    part_name: str = "",
+) -> Optional[TopoDS_Solid]:
     """Ensure a TopoDS_Shape is a valid TopoDS_Solid."""
     if shape is None or shape.IsNull():
         return None
@@ -113,7 +119,37 @@ def _heal_solid(shape: TopoDS_Shape) -> Optional[TopoDS_Solid]:
         fixer = ShapeFix_Shape(shape)
         fixer.Perform()
         solids = _extract_solids(fixer.Shape())
-        return solids[0] if solids else to_solid(shape)
+        cand = solids[0] if solids else to_solid(shape)
+        if make_brep_check_analyzer(cand, geom_controls=False, parallel=True).IsValid():
+            return cand
+        # Escalation: corrupt 2D trimming curves (insane UVs) defeat ShapeFix but are
+        # exactly regenerable from the intact 3D curves (zero geometry change).
+        # Each stage applies its own strict gates and returns the input object
+        # unchanged when they fail, so a changed object means gated success.
+        # (Absolute solid-level validity may stay out of reach from pre-existing
+        # defects elsewhere, which must not veto a strictly improving repair.)
+        try:
+            repaired = _reproject_insane_face_pcurves(cand, logs if logs is not None else [])
+            if repaired is not None and not repaired.IsNull() and repaired is not cand:
+                cand = to_solid(repaired)
+        except Exception:
+            pass
+        # Escalation: self-touching wrapping faces (unrepresentable as one patch)
+        # are split into valid subfaces sharing the original edges (zero geometry change).
+        try:
+            repaired2 = _repair_wrapping_face_grid(cand, logs if logs is not None else [])
+            if repaired2 is not None and not repaired2.IsNull() and repaired2 is not cand:
+                cand = to_solid(repaired2)
+        except Exception:
+            pass
+        if logs is not None and not make_brep_check_analyzer(
+            cand, geom_controls=False, parallel=True
+        ).IsValid():
+            logs.append(
+                f"Part '{part_name}' remains BRep-invalid after healing "
+                f"(best-effort result kept; may show defects in strict STEP viewers)"
+            )
+        return cand
 
     if shape.ShapeType() == TopAbs_SHELL:
         mk = BRepBuilderAPI_MakeSolid(to_shell(shape))
@@ -866,7 +902,7 @@ def simplify_assembly_to_single_solid(
     for p in kept_parts_sorted:
         if cancel_check and cancel_check():
             raise InterruptedError("Operation cancelled by user.")
-        healed = _heal_solid(p.shape)
+        healed = _heal_solid(p.shape, logs=logs, part_name=p.name)
         if healed is not None:
             solids.append(healed)
             valid_parts.append(p)
