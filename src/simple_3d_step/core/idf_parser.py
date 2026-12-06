@@ -14,7 +14,6 @@ from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_MakeEdge,
     BRepBuilderAPI_MakeFace,
     BRepBuilderAPI_MakeWire,
-    BRepBuilderAPI_Transform,
 )
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepGProp import BRepGProp
@@ -24,11 +23,16 @@ from OCP.gp import gp_Ax1, gp_Ax2, gp_Circ, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.ShapeFix import ShapeFix_Face, ShapeFix_Shape, ShapeFix_Wire
 from OCP.TopAbs import TopAbs_SOLID
-from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS_Shape, TopoDS_Wire
+from scipy.spatial import cKDTree
 
 from simple_3d_step.core.occt_compat import ShapeList
+from simple_3d_step.core.shape_ops import (
+    cached_centered_box_proto,
+    cached_vertical_cylinder_proto,
+    count_subshapes,
+)
 from simple_3d_step.models import PcbSimplifiedPart, RGBColor
 
 
@@ -701,50 +705,64 @@ def align_idf_to_step_board(
     if step_pts is None or len(step_pts) == 0 or not placed:
         return best_align
 
-    best_score = -1.0
-    for rot in candidates:
-        cand = IdfAlignment(
-            dx=board_cx - idf_cx,
-            dy=board_cy - idf_cy,
-            rot_deg=rot,
-            idf_center_x=idf_cx,
-            idf_center_y=idf_cy,
-            board_z_bottom=bz0,
-            board_z_top=bz1,
+    tree = cKDTree(step_pts)
+    pl_xy = np.array([[pl.x_mm, pl.y_mm] for pl in placed], dtype=np.float64)
+    rx = pl_xy[:, 0] - idf_cx
+    ry = pl_xy[:, 1] - idf_cy
+    base_dx = board_cx - idf_cx
+    base_dy = board_cy - idf_cy
+
+    def _transform_all(rot_deg: float, dx: float, dy: float) -> np.ndarray:
+        if abs(rot_deg) < 1e-6:
+            return np.column_stack((pl_xy[:, 0] + dx, pl_xy[:, 1] + dy))
+        rad = math.radians(rot_deg)
+        c, s = math.cos(rad), math.sin(rad)
+        return np.column_stack(
+            (idf_cx + (rx * c - ry * s) + dx, idf_cy + (rx * s + ry * c) + dy)
         )
-        # Count how many IDF components land within 2.5 mm of an existing STEP component
-        hits = 0.0
-        for pl in placed:
-            wx, wy = cand.transform_xy(pl.x_mm, pl.y_mm)
-            dists = np.hypot(step_pts[:, 0] - wx, step_pts[:, 1] - wy)
-            dmin = float(np.min(dists))
-            if dmin <= 2.5:
-                hits += 1.0 + max(0.0, (2.5 - dmin) * 0.05)
+
+    best_score = -1.0
+    best_w_xy: Optional[np.ndarray] = None
+    for rot in candidates:
+        w_xy = _transform_all(rot, base_dx, base_dy)
+        dists, _ = tree.query(w_xy, workers=1)
+        dists_arr = np.asarray(dists, dtype=np.float64)
+        mask = dists_arr <= 2.5
+        hits = float(np.count_nonzero(mask))
+        if hits > 0.0:
+            hits += float(np.sum(np.maximum(0.0, (2.5 - dists_arr[mask]) * 0.05)))
         # Slight tie-breaker favoring 0 degrees (standard Altium export)
         if rot == 0.0:
             hits += 0.25
         if hits > best_score:
             best_score = hits
-            best_align = cand
+            best_align = IdfAlignment(
+                dx=base_dx,
+                dy=base_dy,
+                rot_deg=rot,
+                idf_center_x=idf_cx,
+                idf_center_y=idf_cy,
+                board_z_bottom=bz0,
+                board_z_top=bz1,
+            )
+            best_w_xy = w_xy
 
     # Refine small translation offset using median residual of matched STEP components
     # (eliminates sub-mm arc-sampling drift between IDF outline and STEP board bbox)
-    res_dx: list[float] = []
-    res_dy: list[float] = []
-    for pl in placed:
-        wx, wy = best_align.transform_xy(pl.x_mm, pl.y_mm)
-        dists = np.hypot(step_pts[:, 0] - wx, step_pts[:, 1] - wy)
-        idx = int(np.argmin(dists))
-        if float(dists[idx]) <= 1.2:
-            res_dx.append(float(step_pts[idx, 0]) - wx)
-            res_dy.append(float(step_pts[idx, 1]) - wy)
-    if len(res_dx) >= 3:
-        best_align.dx += float(np.median(res_dx))
-        best_align.dy += float(np.median(res_dy))
-        # Snap near-zero residual to exact 0.0 (same-origin Altium STEP + IDF export)
-        if abs(best_align.dx) < 0.05 and abs(best_align.dy) < 0.05 and best_align.rot_deg == 0.0:
-            best_align.dx = 0.0
-            best_align.dy = 0.0
+    if best_w_xy is not None:
+        dists, idxs = tree.query(best_w_xy, workers=1)
+        dists_arr = np.asarray(dists, dtype=np.float64)
+        idxs_arr = np.asarray(idxs, dtype=np.intp)
+        close_mask = dists_arr <= 1.2
+        if int(np.count_nonzero(close_mask)) >= 3:
+            matched_step = step_pts[idxs_arr[close_mask]]
+            matched_idf = best_w_xy[close_mask]
+            best_align.dx += float(np.median(matched_step[:, 0] - matched_idf[:, 0]))
+            best_align.dy += float(np.median(matched_step[:, 1] - matched_idf[:, 1]))
+            # Snap near-zero residual to exact 0.0 (same-origin Altium STEP + IDF export)
+            if abs(best_align.dx) < 0.05 and abs(best_align.dy) < 0.05 and best_align.rot_deg == 0.0:
+                best_align.dx = 0.0
+                best_align.dy = 0.0
 
     return best_align
 
@@ -857,6 +875,9 @@ def build_idf_box_shape(
     return proto.Located(TopLoc_Location(trsf))
 
 
+_ALNUM_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+
+
 def build_idf_box_proto_and_trsf(
     cx: float,
     cy: float,
@@ -868,7 +889,7 @@ def build_idf_box_proto_and_trsf(
 ) -> tuple[TopoDS_Shape, gp_Trsf]:
     """Return canonical origin-centered box prototype + rigid gp_Trsf for XCAF instancing."""
     h = max(0.1, z_max - z_min)
-    proto = BRepPrimAPI_MakeBox(gp_Pnt(-0.5 * w, -0.5 * d, 0.0), w, d, h).Shape()
+    proto = cached_centered_box_proto(w, d, h)
 
     trsf_rot = gp_Trsf()
     if abs(rot_deg) > 1e-6:
@@ -909,9 +930,40 @@ def supplement_missing_idf_parts(
     alignment = align_idf_to_step_board(idf, board_bbox_min, board_bbox_max, existing_step_parts)
     board_z_mid = 0.5 * (alignment.board_z_bottom + alignment.board_z_top)
 
+    # Pre-index existing STEP parts once for O(1) RefDes/token lookups and vectorized XY matching
+    exact_ref_to_idx: dict[str, int] = {}
+    token_to_first_idx: dict[str, int] = {}
+    for sc_idx, sc in enumerate(existing_step_parts):
+        if sc.ref_des:
+            r_up = sc.ref_des.strip().upper()
+            if r_up:
+                exact_ref_to_idx.setdefault(r_up, sc_idx)
+        if sc.name:
+            for tok in _ALNUM_TOKEN_RE.findall(sc.name.upper()):
+                token_to_first_idx.setdefault(tok, sc_idx)
+
+    side_groups: dict[bool, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    if existing_step_parts:
+        sc_bmin = np.array([sc.bbox_min for sc in existing_step_parts], dtype=np.float64)
+        sc_bmax = np.array([sc.bbox_max for sc in existing_step_parts], dtype=np.float64)
+        sc_centers = 0.5 * (sc_bmin + sc_bmax)
+        sc_areas = np.maximum(1e-9, (sc_bmax[:, 0] - sc_bmin[:, 0]) * (sc_bmax[:, 1] - sc_bmin[:, 1]))
+        is_top_arr = sc_centers[:, 2] >= board_z_mid
+        for side_flag in (True, False):
+            idxs = np.flatnonzero(is_top_arr == side_flag)
+            if len(idxs) > 0:
+                side_groups[side_flag] = (
+                    idxs,
+                    sc_bmin[idxs, :2],
+                    sc_bmax[idxs, :2],
+                    sc_centers[idxs, :2],
+                    sc_areas[idxs],
+                )
+
     added: list[PcbSimplifiedPart] = []
     matched_count = 0
     matched_names: dict[int, str] = {}
+    col_key = tuple(int(round(c * 255)) for c in default_color)
 
     for pl in idf.placements:
         if not pl.is_placed:
@@ -925,35 +977,40 @@ def supplement_missing_idf_parts(
         # 2nd priority: RefDes token in STEP component name
         # 3rd priority: same-side XY spatial overlap / centroid proximity
         matched_idx: Optional[int] = None
-        pl_ref_up = pl.ref_des.strip().upper()
-        if pl_ref_up and pl_ref_up not in ("NOREFDES", "BOARD", "PCB"):
-            for sc_idx, sc in enumerate(existing_step_parts):
-                if sc.ref_des and sc.ref_des.strip().upper() == pl_ref_up:
-                    matched_idx = sc_idx
-                    break
+        pl_ref = pl.ref_des.strip()
+        pl_ref_up = pl_ref.upper()
+        is_valid_ref = bool(pl_ref_up) and pl_ref_up not in ("NOREFDES", "BOARD", "PCB")
+        if is_valid_ref:
+            matched_idx = exact_ref_to_idx.get(pl_ref_up)
+            if matched_idx is None:
+                if pl_ref_up.isalnum():
+                    matched_idx = token_to_first_idx.get(pl_ref_up)
+                else:
+                    pat = re.compile(
+                        r"(?<![A-Za-z0-9])" + re.escape(pl_ref) + r"(?![A-Za-z0-9])",
+                        flags=re.IGNORECASE,
+                    )
+                    for sc_idx, sc in enumerate(existing_step_parts):
+                        if pat.search(sc.name) is not None:
+                            matched_idx = sc_idx
+                            break
 
         if matched_idx is None:
-            best_dist = float("inf")
-            for sc_idx, sc in enumerate(existing_step_parts):
-                if _refdes_matches_name(pl.ref_des, sc.name):
-                    matched_idx = sc_idx
-                    break
-                sc_center = sc.center
-                sc_is_top = float(sc_center[2]) >= board_z_mid
-                if sc_is_top != (pl.side != "BOTTOM"):
-                    continue
-                sc_aabb = (
-                    float(sc.bbox_min[0]),
-                    float(sc.bbox_min[1]),
-                    float(sc.bbox_max[0]),
-                    float(sc.bbox_max[1]),
-                )
-                ov = _xy_overlap_ratio(idf_aabb, sc_aabb)
-                dist = math.hypot(float(sc_center[0]) - wx, float(sc_center[1]) - wy)
-                if ov >= 0.30 or dist <= max(0.8, 0.35 * min(w, d)):
-                    if dist < best_dist:
-                        best_dist = dist
-                        matched_idx = sc_idx
+            grp = side_groups.get(pl.side != "BOTTOM")
+            if grp is not None:
+                g_idxs, g_min, g_max, g_ctr, g_area = grp
+                ix = np.maximum(0.0, np.minimum(idf_aabb[2], g_max[:, 0]) - np.maximum(idf_aabb[0], g_min[:, 0]))
+                iy = np.maximum(0.0, np.minimum(idf_aabb[3], g_max[:, 1]) - np.maximum(idf_aabb[1], g_min[:, 1]))
+                inter = ix * iy
+                idf_area = max(1e-9, (idf_aabb[2] - idf_aabb[0]) * (idf_aabb[3] - idf_aabb[1]))
+                ov = inter / np.minimum(idf_area, g_area)
+                dists = np.hypot(g_ctr[:, 0] - wx, g_ctr[:, 1] - wy)
+                dist_thr = max(0.8, 0.35 * min(w, d))
+                cand_mask = (ov >= 0.30) | (dists <= dist_thr)
+                if np.any(cand_mask):
+                    cand_pos = np.flatnonzero(cand_mask)
+                    best_rel = int(cand_pos[int(np.argmin(dists[cand_pos]))])
+                    matched_idx = int(g_idxs[best_rel])
 
         if matched_idx is not None:
             matched_count += 1
@@ -976,10 +1033,9 @@ def supplement_missing_idf_parts(
             prot = (prot + 90.0) % 360.0
         proto_box, trsf = build_idf_box_proto_and_trsf(wx, wy, pw, pd, prot, z_min, z_max)
         shape = proto_box.Located(TopLoc_Location(trsf))
-        col_key = tuple(int(round(c * 255)) for c in default_color)
         proto_key = ("idf_box", round(pw, 2), round(pd, 2), round(ph, 2), col_key)
 
-        ref = pl.ref_des.strip()
+        ref = pl_ref
         pkg = pl.package_name.strip()
         comp_name = _format_idf_part_name(ref, pkg, fallback=f"IDF_Part_{len(added) + 1}")
 
@@ -1009,12 +1065,7 @@ def supplement_missing_idf_parts(
 # ---------------------------------------------------------------------------
 
 def _count_solids(shape: TopoDS_Shape) -> int:
-    cnt = 0
-    exp = TopExp_Explorer(shape, TopAbs_SOLID)
-    while exp.More():
-        cnt += 1
-        exp.Next()
-    return cnt
+    return count_subshapes(shape, TopAbs_SOLID)
 
 
 def _arc_midpoint_2d(
@@ -1418,9 +1469,7 @@ def build_idf_cylinder_proto_and_trsf(
     """Return canonical origin-centered cylinder prototype + rigid gp_Trsf for XCAF instancing."""
     r = max(0.1, float(radius))
     h = max(0.1, float(z_max - z_min))
-    proto = BRepPrimAPI_MakeCylinder(
-        gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), r, h
-    ).Shape()
+    proto = cached_vertical_cylinder_proto(r, h)
     trsf = gp_Trsf()
     trsf.SetTranslation(gp_Vec(cx, cy, z_min))
     return proto, trsf

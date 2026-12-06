@@ -32,6 +32,7 @@ class TessellatedAssembly:
     tri_normals: np.ndarray           # (T, 3) float64
     tri_centroids: np.ndarray         # (T, 3) float64
     part_tri_slices: dict[int, tuple[int, int]] = field(default_factory=dict)
+    part_vert_slices: dict[int, tuple[int, int]] = field(default_factory=dict)
     part_face_counts: dict[int, int] = field(default_factory=dict)
     mesh: Optional[trimesh.Trimesh] = None
 
@@ -49,11 +50,12 @@ def extract_shape_triangles(
     vert_offset = 0
     face_idx = 0
 
+    triangulation_fn = BRep_Tool.Triangulation_s
     exp = TopExp_Explorer(shape, TopAbs_FACE)
     while exp.More():
         face = to_face(exp.Current())
         loc = TopLoc_Location()
-        triangulation = BRep_Tool.Triangulation_s(face, loc)
+        triangulation = triangulation_fn(face, loc)
         if triangulation is not None and triangulation.NbTriangles() > 0:
             nb_nodes = triangulation.NbNodes()
             nb_tris = triangulation.NbTriangles()
@@ -84,8 +86,7 @@ def extract_shape_triangles(
 
             tri_fn = triangulation.Triangle
             tris = np.empty((nb_tris, 3), dtype=np.int64)
-            is_rev = face.Orientation() == TopAbs_REVERSED
-            if is_rev:
+            if face.Orientation() == TopAbs_REVERSED:
                 for t in range(1, nb_tris + 1):
                     n1, n2, n3 = tri_fn(t).Get()
                     tris[t - 1, 0] = n1
@@ -132,10 +133,9 @@ def tessellate_shape_triangles(
 
     Triangle winding respects face orientation so normals point outward.
     """
-    mesher = BRepMesh_IncrementalMesh(
+    BRepMesh_IncrementalMesh(
         shape, float(linear_deflection), False, float(angular_deflection), True
     )
-    mesher.Perform()
     return extract_shape_triangles(shape)
 
 
@@ -179,10 +179,11 @@ def mesh_shapes_in_parallel_buckets(
                 builder.Add(comp, shp)
             target = comp
 
-        mesher = BRepMesh_IncrementalMesh(
+        # Note: BRepMesh_IncrementalMesh constructor runs Perform() automatically when
+        # geometric parameters are supplied; avoid calling .Perform() a second time.
+        BRepMesh_IncrementalMesh(
             target, float(bucket_defl), False, float(angular_deflection), True
         )
-        mesher.Perform()
 
 
 def build_subset_trimesh(
@@ -192,18 +193,52 @@ def build_subset_trimesh(
     """Extract a Trimesh containing only the triangles belonging to `part_ids` (zero re-meshing)."""
     if tessellated is None or len(tessellated.faces) == 0:
         return None
+
+    pids = list(dict.fromkeys(part_ids))
+    if not pids:
+        return None
+
+    # Fast path 1: single part with contiguous vertex slice -> O(1) slice without sorting
+    if len(pids) == 1:
+        pid = pids[0]
+        ts, te = tessellated.part_tri_slices.get(pid, (0, 0))
+        if te <= ts:
+            return None
+        vs_ve = tessellated.part_vert_slices.get(pid)
+        if vs_ve is not None and vs_ve[1] > vs_ve[0]:
+            vs, ve = vs_ve
+            return trimesh.Trimesh(
+                vertices=tessellated.vertices[vs:ve],
+                faces=tessellated.faces[ts:te] - vs,
+                process=False,
+            )
+
+    # Fast path 2: all non-empty parts selected -> reuse existing Trimesh & its Embree BVH directly
+    total_tris = 0
     face_chunks: list[np.ndarray] = []
-    for pid in part_ids:
+    for pid in pids:
         s, e = tessellated.part_tri_slices.get(pid, (0, 0))
         if e > s:
             face_chunks.append(tessellated.faces[s:e])
+            total_tris += e - s
+
     if not face_chunks:
         return None
-    sub_faces = np.vstack(face_chunks)
-    # Compact vertex array to referenced vertices so mesh.bounds reflects ONLY kept_parts
-    used_verts, inv = np.unique(sub_faces.ravel(), return_inverse=True)
+
+    if total_tris == len(tessellated.faces) and tessellated.mesh is not None:
+        return tessellated.mesh
+
+    sub_faces = face_chunks[0] if len(face_chunks) == 1 else np.vstack(face_chunks)
+
+    # Linear O(V + T) vertex compaction via boolean mask (preserves exact vertex order & tight bounds)
+    n_verts = len(tessellated.vertices)
+    used_mask = np.zeros(n_verts, dtype=bool)
+    used_mask[sub_faces] = True
+    used_verts = np.flatnonzero(used_mask)
+    remap = np.empty(n_verts, dtype=np.int64)
+    remap[used_verts] = np.arange(len(used_verts), dtype=np.int64)
     compact_verts = tessellated.vertices[used_verts]
-    compact_faces = inv.reshape(-1, 3)
+    compact_faces = remap[sub_faces]
     return trimesh.Trimesh(vertices=compact_verts, faces=compact_faces, process=False)
 
 
@@ -236,22 +271,24 @@ def tessellate_assembly(
         cancel_check=cancel_check,
     )
 
-    # Phase B: Extract triangulations per part preserving exact part/face index mappings
+    # Phase B: Extract triangulations per part preserving exact part/face/vertex index mappings
     all_verts: list[np.ndarray] = []
     all_faces: list[np.ndarray] = []
     all_part_ids: list[np.ndarray] = []
     all_face_ids: list[np.ndarray] = []
     part_tri_slices: dict[int, tuple[int, int]] = {}
+    part_vert_slices: dict[int, tuple[int, int]] = {}
     part_face_counts: dict[int, int] = {}
 
     vert_offset = 0
     tri_offset = 0
+    prog_step = max(1, n_parts // 20)
 
     for idx, part in enumerate(assembly.parts):
         if cancel_check and cancel_check():
             raise InterruptedError("Operation cancelled by user.")
 
-        if progress_cb and (idx % max(1, n_parts // 20) == 0 or idx == n_parts - 1):
+        if progress_cb and (idx % prog_step == 0 or idx == n_parts - 1):
             frac = 0.15 + 0.20 * ((idx + 1) / max(n_parts, 1))
             progress_cb(frac, f"Extracting mesh ({idx + 1}/{n_parts}): {part.name}")
 
@@ -264,10 +301,12 @@ def tessellate_assembly(
             all_part_ids.append(np.full(len(f), part.part_id, dtype=np.int32))
             all_face_ids.append(fids)
             part_tri_slices[part.part_id] = (tri_offset, tri_offset + len(f))
+            part_vert_slices[part.part_id] = (vert_offset, vert_offset + len(v))
             vert_offset += len(v)
             tri_offset += len(f)
         else:
             part_tri_slices[part.part_id] = (tri_offset, tri_offset)
+            part_vert_slices[part.part_id] = (vert_offset, vert_offset)
 
     if not all_verts:
         empty_v = np.zeros((0, 3), dtype=np.float64)
@@ -281,6 +320,7 @@ def tessellate_assembly(
             tri_normals=np.zeros((0, 3), dtype=np.float64),
             tri_centroids=np.zeros((0, 3), dtype=np.float64),
             part_tri_slices=part_tri_slices,
+            part_vert_slices=part_vert_slices,
             part_face_counts=part_face_counts,
             mesh=trimesh.Trimesh(vertices=empty_v, faces=empty_f, process=False),
         )
@@ -299,7 +339,7 @@ def tessellate_assembly(
     tri_areas = 0.5 * norms
     safe_norms = np.where(norms > 1e-12, norms, 1.0)[:, None]
     tri_normals = cross / safe_norms
-    tri_centroids = (v0 + v1 + v2) / 3.0
+    tri_centroids = (v0 + v1 + v2) * (1.0 / 3.0)
 
     # Keep process=False so triangle indices remain 1:1 with tri_part_id & tri_face_id
     mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
@@ -313,6 +353,7 @@ def tessellate_assembly(
         tri_normals=tri_normals,
         tri_centroids=tri_centroids,
         part_tri_slices=part_tri_slices,
+        part_vert_slices=part_vert_slices,
         part_face_counts=part_face_counts,
         mesh=mesh,
     )

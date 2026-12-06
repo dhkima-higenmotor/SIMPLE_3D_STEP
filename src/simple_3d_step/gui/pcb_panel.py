@@ -39,16 +39,21 @@ from simple_3d_step.core.idf_parser import (
     find_matching_idf_files,
 )
 from simple_3d_step.core.worker import CadWorkerClient
-from simple_3d_step.gui.batch_panel import (
+from simple_3d_step.gui.log_panel import LogPanel
+from simple_3d_step.gui.queue_base import (
     ST_CANCELLED,
     ST_DONE,
     ST_FAILED,
     ST_PENDING,
     ST_RUNNING,
     ST_SKIPPED,
+    STEP_FILETYPES,
     STEP_SUFFIXES,
+    MultiWorkerQueueMixin,
+    QueueWorkerSlot,
+    configure_queue_tree_tags,
+    create_scrollable_card_body,
 )
-from simple_3d_step.gui.log_panel import LogPanel
 from simple_3d_step.gui.theme import COLORS, FONTS
 from simple_3d_step.models import PcbSimplifyConfig, RGBColor
 
@@ -61,33 +66,7 @@ def default_pcb_output_path(source: Path) -> Path:
 
 def build_pcb_simplify_config(cfg: AppConfig) -> PcbSimplifyConfig:
     """Map ``config.json`` values onto ``PcbSimplifyConfig``."""
-    raw_col = getattr(cfg, "pcb_idf_default_color", None) or [0.35, 0.35, 0.38]
-    if isinstance(raw_col, (list, tuple)) and len(raw_col) >= 3:
-        idf_color: RGBColor = (
-            max(0.0, min(1.0, float(raw_col[0]))),
-            max(0.0, min(1.0, float(raw_col[1]))),
-            max(0.0, min(1.0, float(raw_col[2]))),
-        )
-    else:
-        idf_color = (0.35, 0.35, 0.38)
-
-    return PcbSimplifyConfig(
-        simplify_leads=bool(cfg.pcb_simplify_leads),
-        detect_cylinders=bool(cfg.pcb_detect_cylinders),
-        detect_hex_posts=bool(cfg.pcb_detect_hex_posts),
-        cylinder_circularity_min=max(0.50, min(0.98, float(cfg.pcb_cylinder_circularity_min))),
-        remove_text_features=bool(cfg.pcb_remove_text_features),
-        small_part_box_mm=max(0.0, float(cfg.pcb_small_part_box_mm)),
-        preserve_simple_max_faces=max(0, int(cfg.pcb_preserve_simple_max_faces)),
-        preserve_colors=bool(cfg.pcb_preserve_colors),
-        use_idf_supplement=bool(cfg.pcb_use_idf_supplement),
-        keep_board_holes=bool(cfg.pcb_keep_board_holes),
-        min_board_hole_mm=max(0.0, float(cfg.pcb_min_board_hole_mm)),
-        exclude_small_part_mm=max(0.0, float(cfg.pcb_exclude_small_part_mm)),
-        min_color_brightness=max(0.0, min(0.85, float(cfg.pcb_min_color_brightness))),
-        idf_default_color=idf_color,
-        step_schema=cfg.step_schema or "AP214",
-    )
+    return cfg.to_pcb_simplify_config()
 
 
 @dataclass
@@ -136,19 +115,15 @@ class PcbBatchItem:
         return f"{prefix} ({pair})"
 
 
-@dataclass
-class _PcbWorkerSlot:
-    """Tracks one persistent CAD subprocess and its currently assigned PCB item."""
-
-    slot_id: int
-    client: CadWorkerClient
-    item_idx: Optional[int] = None
-    cmd_id: Optional[int] = None
-    file_progress: float = 0.0
+_PcbWorkerSlot = QueueWorkerSlot
 
 
-class PcbPanel(tk.Frame):
+class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
     """Multi-worker parallel Altium PCB STEP + IDF simplifier driven by ``config.json``."""
+
+    _WORKER_START_LABEL = "background CAD worker process (PCB Mode)"
+    _WORKER_POOL_LABEL = "parallel PCB CAD worker"
+    _WORKER_READY_LABEL = "Background PCB CAD worker"
 
     def __init__(
         self,
@@ -156,7 +131,7 @@ class PcbPanel(tk.Frame):
         config_path: Optional[Path] = None,
         initial_files: Optional[Iterable[Path]] = None,
     ) -> None:
-        super().__init__(parent, background=COLORS["app_bg"])
+        tk.Frame.__init__(self, parent, background=COLORS["app_bg"])
 
         self._config_path = Path(config_path) if config_path else get_default_config_path()
         self._config: AppConfig = load_config(self._config_path)
@@ -204,22 +179,6 @@ class PcbPanel(tk.Frame):
         self._log_panel.append_log(
             "PCB mode: per-component 1-solid simplification with color preservation, IDF supplementation, and standalone IDF-only STEP generation."
         )
-
-    # ------------------------------------------------------------------
-    # Public state used by the main window (tab label / title sync)
-    # ------------------------------------------------------------------
-
-    @property
-    def running(self) -> bool:
-        return self._running
-
-    @property
-    def completed(self) -> int:
-        return self._done_count
-
-    @property
-    def total(self) -> int:
-        return self._total
 
     # ------------------------------------------------------------------
     # Layout
@@ -408,18 +367,7 @@ class PcbPanel(tk.Frame):
         self._files_box.rowconfigure(0, weight=1)
         self._files_box.columnconfigure(0, weight=1)
 
-        self._tree.tag_configure(
-            "done", background=COLORS["success_soft"], foreground=COLORS["success_text"]
-        )
-        self._tree.tag_configure(
-            "failed", background=COLORS["danger_soft"], foreground=COLORS["danger_text"]
-        )
-        self._tree.tag_configure(
-            "running", background=COLORS["accent_soft"], foreground=COLORS["accent_text"]
-        )
-        self._tree.tag_configure(
-            "skipped", background=COLORS["warning_soft"], foreground=COLORS["warning_text"]
-        )
+        configure_queue_tree_tags(self._tree)
 
         self._tree.bind("<Double-1>", self._on_tree_double_click)
         self._tree.bind("<Button-3>", self._on_tree_right_click)
@@ -451,32 +399,9 @@ class PcbPanel(tk.Frame):
         tk.Frame(card, height=1, background=COLORS["border"]).pack(fill=tk.X)
 
         # Scroll-safe canvas so controls never clip on compact window heights
-        scroll_wrap = tk.Frame(card, background=COLORS["surface"])
-        scroll_wrap.pack(fill=tk.BOTH, expand=True)
-
-        self._params_canvas = tk.Canvas(
-            scroll_wrap,
-            background=COLORS["surface"],
-            highlightthickness=0,
-            borderwidth=0,
-            width=290,
+        self._params_canvas, body, _ = create_scrollable_card_body(
+            card, width=290, padding=8, bind_mousewheel=False
         )
-        vscroll = ttk.Scrollbar(scroll_wrap, orient=tk.VERTICAL, command=self._params_canvas.yview)
-        self._params_canvas.configure(yscrollcommand=vscroll.set)
-        self._params_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        vscroll.pack(side=tk.RIGHT, fill=tk.Y)
-
-        body = ttk.Frame(self._params_canvas, style="Card.TFrame", padding=8)
-        body_win = self._params_canvas.create_window((0, 0), window=body, anchor=tk.NW)
-
-        def _on_body_cfg(_event=None) -> None:
-            self._params_canvas.configure(scrollregion=self._params_canvas.bbox("all"))
-
-        def _on_canvas_cfg(event) -> None:
-            self._params_canvas.itemconfigure(body_win, width=event.width)
-
-        body.bind("<Configure>", _on_body_cfg)
-        self._params_canvas.bind("<Configure>", _on_canvas_cfg)
 
         # Section: Filtering & Color Visibility
         sec = ttk.LabelFrame(body, text="Board & Component Filters", padding=(8, 5))
@@ -659,16 +584,6 @@ class PcbPanel(tk.Frame):
     # ------------------------------------------------------------------
     # Queue table helpers
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _row_tag(status: str) -> str:
-        return {
-            ST_DONE: "done",
-            ST_FAILED: "failed",
-            ST_CANCELLED: "failed",
-            ST_RUNNING: "running",
-            ST_SKIPPED: "skipped",
-        }.get(status, "pending")
 
     def _insert_row(self, idx: int, item: PcbBatchItem) -> None:
         self._tree.insert(
@@ -1095,10 +1010,7 @@ class PcbPanel(tk.Frame):
             parent=self,
             title="Select PCB STEP Files",
             initialdir=init_dir,
-            filetypes=[
-                ("STEP Files", ("*.step", "*.stp", "*.STEP", "*.STP")),
-                ("All Files", "*.*" if os.name == "nt" else "*"),
-            ],
+            filetypes=STEP_FILETYPES,
         )
         if selected:
             self.queue_files([Path(p) for p in selected])
@@ -1242,29 +1154,10 @@ class PcbPanel(tk.Frame):
             )
 
     def _on_remove_selected(self) -> None:
-        if self._running:
-            return
-        selected = sorted((int(iid) for iid in self._tree.selection()), reverse=True)
-        if not selected:
-            self._log_panel.append_log("No rows selected to remove.")
-            return
-        for idx in selected:
-            if 0 <= idx < len(self._items):
-                del self._items[idx]
-        self._refresh_tree()
-        self._update_controls()
-        self._log_panel.append_log(
-            f"Removed {len(selected)} file(s) — {len(self._items)} file(s) queued."
-        )
+        self._remove_selected_rows()
 
     def _on_clear_list(self) -> None:
-        if self._running or not self._items:
-            return
-        count = len(self._items)
-        self._items.clear()
-        self._refresh_tree()
-        self._update_controls()
-        self._log_panel.append_log(f"Cleared {count} file(s) from the PCB queue.")
+        self._clear_all_rows("PCB queue")
 
     # ------------------------------------------------------------------
     # Viewer & Context Menu
@@ -1402,41 +1295,10 @@ class PcbPanel(tk.Frame):
         )
         self._advance()
 
-    def _active_slots(self) -> list[_PcbWorkerSlot]:
-        return [s for s in self._slots if s.item_idx is not None]
-
     def _clear_slot(self, slot: _PcbWorkerSlot) -> None:
         slot.item_idx = None
         slot.cmd_id = None
         slot.file_progress = 0.0
-
-    def ensure_worker(self) -> CadWorkerClient:
-        """Create the primary persistent CAD worker process lazily on first tab visit or RUN."""
-        if not self._slots:
-            self._log_panel.append_log("Starting background CAD worker process (PCB Mode)...")
-            client = CadWorkerClient()
-            self._slots.append(_PcbWorkerSlot(slot_id=0, client=client))
-            self._worker = client
-            if self._poll_after_id is None:
-                self._poll_after_id = self.after(40, self._poll_worker)
-        return self._slots[0].client
-
-    def _ensure_worker_pool(self, count: int) -> None:
-        count = max(1, int(count))
-        budget = threads_per_batch_worker(count)
-        self.ensure_worker()
-        for slot in self._slots[:count]:
-            if slot.item_idx is None:
-                slot.client.set_max_threads(budget)
-        while len(self._slots) < count:
-            sid = len(self._slots)
-            self._log_panel.append_log(
-                f"Starting parallel PCB CAD worker #{sid + 1} (thread budget={budget})..."
-            )
-            client = CadWorkerClient(max_threads=budget)
-            self._slots.append(_PcbWorkerSlot(slot_id=sid, client=client))
-        if self._poll_after_id is None:
-            self._poll_after_id = self.after(40, self._poll_worker)
 
     def _advance(self) -> None:
         if self._stop_requested:
@@ -1501,14 +1363,7 @@ class PcbPanel(tk.Frame):
         self._log_panel.set_progress(overall, f"{prefix} {name} — {message}")
 
     def stop(self) -> None:
-        if not self._running or self._stop_requested:
-            return
-        self._stop_requested = True
-        for slot in self._slots:
-            if slot.item_idx is not None:
-                slot.client.request_cancel()
-        self._update_controls()
-        self._log_panel.append_log(
+        self._stop_active_workers(
             "Stop requested — aborting active PCB file(s); remaining files will be skipped."
         )
 
@@ -1570,46 +1425,9 @@ class PcbPanel(tk.Frame):
     # ------------------------------------------------------------------
 
     def _poll_worker(self) -> None:
-        self._poll_after_id = None
-        if not self._slots:
-            return
-        try:
-            if not self.winfo_exists():
-                return
-        except tk.TclError:
-            return
-
-        for slot in list(self._slots):
-            for ev in slot.client.poll_events():
-                if ev.kind == "worker_ready":
-                    tag = f" #{slot.slot_id + 1}" if slot.slot_id > 0 else ""
-                    self._log_panel.append_log(f"✔ Background PCB CAD worker{tag} ready")
-                elif ev.kind == "progress":
-                    cmd_id, frac, msg = ev.payload
-                    if cmd_id == slot.cmd_id and self._running:
-                        self._on_progress(frac, msg, slot=slot)
-                elif ev.kind == "done":
-                    cmd_id, cmd_name, res = ev.payload
-                    if cmd_name == "configure_threads":
-                        continue
-                    if cmd_id != slot.cmd_id or not self._running:
-                        continue
-                    self._handle_done(res, slot=slot)
-                elif ev.kind == "cancelled":
-                    cmd_id, _cmd_name, msg = ev.payload
-                    if cmd_id != slot.cmd_id or not self._running:
-                        continue
-                    self._handle_cancelled(msg, slot=slot)
-                elif ev.kind in ("error", "crashed"):
-                    cmd_id = ev.payload[0]
-                    if cmd_id != slot.cmd_id or not self._running:
-                        continue
-                    self._handle_failure(
-                        ev.payload[2], crashed=(ev.kind == "crashed"), slot=slot
-                    )
-
-        if self._slots:
-            self._poll_after_id = self.after(40, self._poll_worker)
+        self._poll_worker_slots(
+            on_done=lambda _cmd_name, res, slot: self._handle_done(res, slot=slot)
+        )
 
     def _handle_done(self, res: dict[str, Any], slot: _PcbWorkerSlot) -> None:
         idx = slot.item_idx
@@ -1685,20 +1503,3 @@ class PcbPanel(tk.Frame):
                 self._finish_batch(stopped=True)
         else:
             self._advance()
-
-    # ------------------------------------------------------------------
-    # Shutdown
-    # ------------------------------------------------------------------
-
-    def shutdown(self) -> None:
-        """Stop polling and cleanly terminate all PCB CAD worker processes."""
-        if self._poll_after_id is not None:
-            try:
-                self.after_cancel(self._poll_after_id)
-            except Exception:
-                pass
-            self._poll_after_id = None
-        for slot in self._slots:
-            slot.client.shutdown()
-        self._slots.clear()
-        self._worker = None

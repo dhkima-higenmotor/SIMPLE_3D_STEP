@@ -7,7 +7,8 @@ from tkinter import ttk
 from typing import Callable, Optional
 
 from simple_3d_step.config import AppConfig
-from simple_3d_step.gui.theme import COLORS, FONTS
+from simple_3d_step.gui.queue_base import create_scrollable_card_body
+from simple_3d_step.gui.theme import COLORS
 from simple_3d_step.models import (
     SimplifyConfig,
     SimplifyResult,
@@ -73,64 +74,9 @@ class ControlPanel(tk.Frame):
         tk.Frame(self, height=1, background=COLORS["border"]).pack(fill=tk.X)
 
         # Vertically scrollable canvas prevents clipping when window is short
-        scroll_wrap = tk.Frame(self, background=COLORS["surface"])
-        scroll_wrap.pack(fill=tk.BOTH, expand=True)
-
-        self._canvas = tk.Canvas(
-            scroll_wrap,
-            background=COLORS["surface"],
-            highlightthickness=0,
-            borderwidth=0,
-            width=390,
+        self._canvas, body, self._vscroll = create_scrollable_card_body(
+            self, width=390, padding=10, bind_mousewheel=True
         )
-        self._vscroll = ttk.Scrollbar(scroll_wrap, orient=tk.VERTICAL, command=self._canvas.yview)
-        self._canvas.configure(yscrollcommand=self._vscroll.set)
-
-        self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self._vscroll.pack(side=tk.RIGHT, fill=tk.Y)
-
-        body = ttk.Frame(self._canvas, style="Card.TFrame", padding=10)
-        self._body_win = self._canvas.create_window((0, 0), window=body, anchor=tk.NW)
-
-        def _on_body_configure(_event=None) -> None:
-            self._canvas.configure(scrollregion=self._canvas.bbox("all"))
-
-        def _on_canvas_configure(event) -> None:
-            self._canvas.itemconfigure(self._body_win, width=event.width)
-
-        body.bind("<Configure>", _on_body_configure)
-        self._canvas.bind("<Configure>", _on_canvas_configure)
-
-        def _on_mousewheel(event) -> None:
-            bbox = self._canvas.bbox("all")
-            if not bbox or bbox[3] <= self._canvas.winfo_height():
-                return
-            num = getattr(event, "num", None)
-            if num == 4:
-                step = -3
-            elif num == 5:
-                step = 3
-            else:
-                delta = getattr(event, "delta", 0)
-                if delta == 0:
-                    return
-                step = int(-1 * (delta / 120))
-                if step == 0:
-                    step = -1 if delta > 0 else 1
-            self._canvas.yview_scroll(step, "units")
-
-        def _bind_wheel(_e=None) -> None:
-            self._canvas.bind_all("<MouseWheel>", _on_mousewheel)
-            self._canvas.bind_all("<Button-4>", _on_mousewheel)
-            self._canvas.bind_all("<Button-5>", _on_mousewheel)
-
-        def _unbind_wheel(_e=None) -> None:
-            self._canvas.unbind_all("<MouseWheel>")
-            self._canvas.unbind_all("<Button-4>")
-            self._canvas.unbind_all("<Button-5>")
-
-        self._canvas.bind("<Enter>", _bind_wheel)
-        self._canvas.bind("<Leave>", _unbind_wheel)
 
         nb = ttk.Notebook(body)
         nb.pack(fill=tk.X, expand=False)

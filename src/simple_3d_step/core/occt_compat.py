@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import io
 import os
-from typing import Optional
+from typing import Callable, Optional
 
 from OCP.BinTools import BinTools
 from OCP.BOPAlgo import BOPAlgo_Options
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.Message import Message, Message_Gravity
 from OCP.OSD import OSD_ThreadPool
 from OCP.TopoDS import (
     TopoDS,
@@ -42,6 +43,40 @@ except ImportError:
 
 _CONFIGURED_MAX_THREADS: Optional[int] = None
 _PARALLEL_DEFAULTS_ENABLED: bool = False
+_BREP_CHECK_SUPPORTS_PARALLEL: Optional[bool] = None
+
+# Resolve OCCT 7.x / 8.x static cast bindings once at import time to eliminate per-call getattr overhead
+to_solid: Callable[[TopoDS_Shape], TopoDS_Solid] = getattr(TopoDS, "Solid", None) or getattr(
+    TopoDS, "Solid_s"
+)
+to_shell: Callable[[TopoDS_Shape], TopoDS_Shell] = getattr(TopoDS, "Shell", None) or getattr(
+    TopoDS, "Shell_s"
+)
+to_face: Callable[[TopoDS_Shape], TopoDS_Face] = getattr(TopoDS, "Face", None) or getattr(
+    TopoDS, "Face_s"
+)
+to_edge: Callable[[TopoDS_Shape], TopoDS_Edge] = getattr(TopoDS, "Edge", None) or getattr(
+    TopoDS, "Edge_s"
+)
+to_wire: Callable[[TopoDS_Shape], TopoDS_Wire] = getattr(TopoDS, "Wire", None) or getattr(
+    TopoDS, "Wire_s"
+)
+to_vertex: Callable[[TopoDS_Shape], TopoDS_Vertex] = getattr(TopoDS, "Vertex", None) or getattr(
+    TopoDS, "Vertex_s"
+)
+
+
+def silence_occt_info_console() -> None:
+    """Suppress verbose OCCT STEP transfer statistics on stdout while keeping alarms/errors."""
+    try:
+        msgr = Message.DefaultMessenger_s()
+        printers = msgr.Printers()
+        for idx in range(1, printers.Length() + 1):
+            printer = printers.Value(idx)
+            if int(printer.GetTraceLevel()) < int(Message_Gravity.Message_Alarm):
+                printer.SetTraceLevel(Message_Gravity.Message_Alarm)
+    except Exception:
+        pass
 
 
 def ensure_occt_parallelism_enabled() -> None:
@@ -49,6 +84,7 @@ def ensure_occt_parallelism_enabled() -> None:
     global _PARALLEL_DEFAULTS_ENABLED
     if _PARALLEL_DEFAULTS_ENABLED:
         return
+    silence_occt_info_console()
     try:
         BOPAlgo_Options.SetParallelMode_s(True)
     except Exception:
@@ -103,11 +139,16 @@ def make_brep_check_analyzer(
     parallel: bool = True,
 ) -> BRepCheck_Analyzer:
     """Construct a BRepCheck_Analyzer with C++ multithreading enabled when supported."""
-    if parallel:
-        try:
+    global _BREP_CHECK_SUPPORTS_PARALLEL
+    if parallel and _BREP_CHECK_SUPPORTS_PARALLEL is not False:
+        if _BREP_CHECK_SUPPORTS_PARALLEL is True:
             return BRepCheck_Analyzer(shape, geom_controls, True)
+        try:
+            res = BRepCheck_Analyzer(shape, geom_controls, True)
+            _BREP_CHECK_SUPPORTS_PARALLEL = True
+            return res
         except TypeError:
-            pass
+            _BREP_CHECK_SUPPORTS_PARALLEL = False
     return BRepCheck_Analyzer(shape, geom_controls)
 
 
@@ -125,36 +166,6 @@ def bytes_to_shape(data: bytes) -> TopoDS_Shape:
     return shape
 
 
-def to_solid(shape: TopoDS_Shape) -> TopoDS_Solid:
-    fn = getattr(TopoDS, "Solid", None) or getattr(TopoDS, "Solid_s")
-    return fn(shape)
-
-
-def to_shell(shape: TopoDS_Shape) -> TopoDS_Shell:
-    fn = getattr(TopoDS, "Shell", None) or getattr(TopoDS, "Shell_s")
-    return fn(shape)
-
-
-def to_face(shape: TopoDS_Shape) -> TopoDS_Face:
-    fn = getattr(TopoDS, "Face", None) or getattr(TopoDS, "Face_s")
-    return fn(shape)
-
-
-def to_edge(shape: TopoDS_Shape) -> TopoDS_Edge:
-    fn = getattr(TopoDS, "Edge", None) or getattr(TopoDS, "Edge_s")
-    return fn(shape)
-
-
-def to_wire(shape: TopoDS_Shape) -> TopoDS_Wire:
-    fn = getattr(TopoDS, "Wire", None) or getattr(TopoDS, "Wire_s")
-    return fn(shape)
-
-
-def to_vertex(shape: TopoDS_Shape) -> TopoDS_Vertex:
-    fn = getattr(TopoDS, "Vertex", None) or getattr(TopoDS, "Vertex_s")
-    return fn(shape)
-
-
 __all__ = [
     "LabelSequence",
     "ShapeHSequence",
@@ -167,6 +178,7 @@ __all__ = [
     "ensure_occt_parallelism_enabled",
     "make_brep_check_analyzer",
     "shape_to_bytes",
+    "silence_occt_info_console",
     "to_edge",
     "to_face",
     "to_shell",

@@ -213,30 +213,72 @@ class PcbComponentGroup:
     is_board: bool = False
     is_heatsink: bool = False
     color: Optional[RGBColor] = None
+    _cache_sig: Optional[tuple[int, int, int]] = field(default=None, init=False, repr=False, compare=False)
+    _cached_bmin: np.ndarray = field(
+        default_factory=lambda: np.zeros(3, dtype=np.float64), init=False, repr=False, compare=False
+    )
+    _cached_bmax: np.ndarray = field(
+        default_factory=lambda: np.zeros(3, dtype=np.float64), init=False, repr=False, compare=False
+    )
+    _cached_vol: float = field(default=0.0, init=False, repr=False, compare=False)
+    _cached_faces: int = field(default=0, init=False, repr=False, compare=False)
+
+    def _ensure_bounds_cache(self) -> None:
+        n = len(self.bodies)
+        sig = (n, id(self.bodies[0]), id(self.bodies[-1])) if n > 0 else (0, 0, 0)
+        if self._cache_sig == sig:
+            return
+        self._cache_sig = sig
+        if n == 0:
+            self._cached_bmin = np.zeros(3, dtype=np.float64)
+            self._cached_bmax = np.zeros(3, dtype=np.float64)
+            self._cached_vol = 0.0
+            self._cached_faces = 0
+        elif n == 1:
+            b = self.bodies[0]
+            self._cached_bmin = b.bbox_min
+            self._cached_bmax = b.bbox_max
+            self._cached_vol = float(max(b.volume, 0.0))
+            self._cached_faces = int(b.face_count)
+        else:
+            bmin = self.bodies[0].bbox_min.copy()
+            bmax = self.bodies[0].bbox_max.copy()
+            vol = max(self.bodies[0].volume, 0.0)
+            faces = self.bodies[0].face_count
+            for b in self.bodies[1:]:
+                np.minimum(bmin, b.bbox_min, out=bmin)
+                np.maximum(bmax, b.bbox_max, out=bmax)
+                vol += max(b.volume, 0.0)
+                faces += b.face_count
+            self._cached_bmin = bmin
+            self._cached_bmax = bmax
+            self._cached_vol = float(vol)
+            self._cached_faces = int(faces)
 
     @property
     def total_volume(self) -> float:
-        return float(sum(max(b.volume, 0.0) for b in self.bodies))
+        self._ensure_bounds_cache()
+        return self._cached_vol
 
     @property
     def total_faces(self) -> int:
-        return int(sum(b.face_count for b in self.bodies))
+        self._ensure_bounds_cache()
+        return self._cached_faces
 
     @property
     def bbox_min(self) -> np.ndarray:
-        if not self.bodies:
-            return np.zeros(3, dtype=np.float64)
-        return np.min(np.vstack([b.bbox_min for b in self.bodies]), axis=0)
+        self._ensure_bounds_cache()
+        return self._cached_bmin
 
     @property
     def bbox_max(self) -> np.ndarray:
-        if not self.bodies:
-            return np.zeros(3, dtype=np.float64)
-        return np.max(np.vstack([b.bbox_max for b in self.bodies]), axis=0)
+        self._ensure_bounds_cache()
+        return self._cached_bmax
 
     @property
     def bbox_size(self) -> np.ndarray:
-        return self.bbox_max - self.bbox_min
+        self._ensure_bounds_cache()
+        return self._cached_bmax - self._cached_bmin
 
 
 @dataclass

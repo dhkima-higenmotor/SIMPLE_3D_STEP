@@ -32,6 +32,7 @@ from simple_3d_step.gui.control_panel import ControlPanel
 from simple_3d_step.gui.log_panel import LogPanel
 from simple_3d_step.gui.part_tree import PartTreePanel
 from simple_3d_step.gui.pcb_panel import PcbPanel
+from simple_3d_step.gui.queue_base import STEP_FILETYPES
 from simple_3d_step.gui.settings_dialog import SettingsDialog
 from simple_3d_step.gui.theme import (
     COLORS,
@@ -45,10 +46,6 @@ from simple_3d_step.models import AssemblyModel, SimplifyResult
 
 
 BASE_TITLE = "SIMPLE 3D STEP — Internal Part Removal & Exact B-Rep Solidifier"
-STEP_FILETYPES = [
-    ("STEP Files", ("*.step", "*.stp", "*.STEP", "*.STP")),
-    ("All Files", "*.*" if os.name == "nt" else "*"),
-]
 
 
 class Simple3DStepApp(tk.Tk):

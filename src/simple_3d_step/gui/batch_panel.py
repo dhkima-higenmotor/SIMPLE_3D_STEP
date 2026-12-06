@@ -34,19 +34,21 @@ from simple_3d_step.config import (
 )
 from simple_3d_step.core.worker import CadWorkerClient
 from simple_3d_step.gui.log_panel import LogPanel
+from simple_3d_step.gui.queue_base import (
+    ST_CANCELLED,
+    ST_DONE,
+    ST_FAILED,
+    ST_PENDING,
+    ST_RUNNING,
+    ST_SKIPPED,
+    STEP_FILETYPES,
+    STEP_SUFFIXES,
+    MultiWorkerQueueMixin,
+    QueueWorkerSlot,
+    configure_queue_tree_tags,
+)
 from simple_3d_step.gui.theme import COLORS, FONTS
 from simple_3d_step.models import SimplifyConfig, VisibilityConfig
-
-
-STEP_SUFFIXES = {".step", ".stp"}
-
-# Status values shown in the queue table
-ST_PENDING = "Pending"
-ST_RUNNING = "Running"
-ST_DONE = "Done"
-ST_FAILED = "Failed"
-ST_CANCELLED = "Cancelled"
-ST_SKIPPED = "Skipped"
 
 
 def default_output_path(source: Path) -> Path:
@@ -57,28 +59,12 @@ def default_output_path(source: Path) -> Path:
 
 def build_visibility_config(cfg: AppConfig) -> VisibilityConfig:
     """Map ``config.json`` values onto the visibility analysis parameters."""
-    return VisibilityConfig(
-        num_views=max(12, int(cfg.num_views)),
-        grid_resolution=max(48, int(cfg.grid_resolution)),
-        enable_pass2_verify=bool(cfg.enable_pass2_verify),
-        min_visible_ratio=max(0.0, float(cfg.min_visible_ratio_pct) / 100.0),
-    )
+    return cfg.to_visibility_config()
 
 
 def build_simplify_config(cfg: AppConfig) -> SimplifyConfig:
     """Map ``config.json`` values onto the exact B-Rep solidification parameters."""
-    return SimplifyConfig(
-        fill_internal_core=bool(cfg.fill_internal_core),
-        core_bridge_gap_mm=max(0.0, float(cfg.core_bridge_gap_mm)),
-        core_inset_mm=max(0.5, float(cfg.core_inset_mm)),
-        connect_floating_parts=bool(cfg.connect_floating_parts),
-        max_island_gap_mm=max(0.0, float(cfg.max_island_gap_mm)),
-        remove_small_holes=bool(cfg.remove_small_holes),
-        max_hole_diameter=max(0.0, float(cfg.max_hole_diameter)),
-        unify_same_domain=bool(cfg.unify_same_domain),
-        keep_largest_only=bool(cfg.keep_largest_only),
-        step_schema=cfg.step_schema or "AP214",
-    )
+    return cfg.to_simplify_config()
 
 
 @dataclass
@@ -90,20 +76,15 @@ class BatchItem:
     output_path: Optional[Path] = None
 
 
-@dataclass
-class _WorkerSlot:
-    """Tracks one persistent CAD subprocess and its currently assigned batch item."""
-
-    slot_id: int
-    client: CadWorkerClient
-    item_idx: Optional[int] = None
-    cmd_id: Optional[int] = None
-    stage: str = ""
-    file_progress: float = 0.0
+_WorkerSlot = QueueWorkerSlot
 
 
-class BatchPanel(tk.Frame):
+class BatchPanel(MultiWorkerQueueMixin, tk.Frame):
     """Multi-worker parallel multi-file STEP simplifier driven by ``config.json``."""
+
+    _WORKER_START_LABEL = "background CAD worker process"
+    _WORKER_POOL_LABEL = "parallel CAD worker"
+    _WORKER_READY_LABEL = "Background CAD worker"
 
     # Relative progress weight of every pipeline stage within a single file
     _STAGE_RANGES = {
@@ -125,7 +106,7 @@ class BatchPanel(tk.Frame):
         config_path: Optional[Path] = None,
         initial_files: Optional[Iterable[Path]] = None,
     ) -> None:
-        super().__init__(parent, background=COLORS["app_bg"])
+        tk.Frame.__init__(self, parent, background=COLORS["app_bg"])
 
         # config.json is re-read on every RUN; the batch panel never writes it
         self._config_path = Path(config_path) if config_path else get_default_config_path()
@@ -166,22 +147,6 @@ class BatchPanel(tk.Frame):
         self._log_panel.append_log(
             "Batch mode: parameters are read from config.json every time RUN is pressed."
         )
-
-    # ------------------------------------------------------------------
-    # Public state used by the main window (tab label / title sync)
-    # ------------------------------------------------------------------
-
-    @property
-    def running(self) -> bool:
-        return self._running
-
-    @property
-    def completed(self) -> int:
-        return self._done_count
-
-    @property
-    def total(self) -> int:
-        return self._total
 
     # ------------------------------------------------------------------
     # Layout
@@ -331,18 +296,7 @@ class BatchPanel(tk.Frame):
         self._files_box.rowconfigure(0, weight=1)
         self._files_box.columnconfigure(0, weight=1)
 
-        self._tree.tag_configure(
-            "done", background=COLORS["success_soft"], foreground=COLORS["success_text"]
-        )
-        self._tree.tag_configure(
-            "failed", background=COLORS["danger_soft"], foreground=COLORS["danger_text"]
-        )
-        self._tree.tag_configure(
-            "running", background=COLORS["accent_soft"], foreground=COLORS["accent_text"]
-        )
-        self._tree.tag_configure(
-            "skipped", background=COLORS["warning_soft"], foreground=COLORS["warning_text"]
-        )
+        configure_queue_tree_tags(self._tree)
 
         # Double-click a row whose output exists -> open it in the configured STEP viewer
         self._tree.bind("<Double-1>", self._on_tree_double_click)
@@ -350,16 +304,6 @@ class BatchPanel(tk.Frame):
     # ------------------------------------------------------------------
     # Queue table helpers
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _row_tag(status: str) -> str:
-        return {
-            ST_DONE: "done",
-            ST_FAILED: "failed",
-            ST_CANCELLED: "failed",
-            ST_RUNNING: "running",
-            ST_SKIPPED: "skipped",
-        }.get(status, "pending")
 
     def _insert_row(self, idx: int, item: BatchItem) -> None:
         self._tree.insert(
@@ -504,38 +448,16 @@ class BatchPanel(tk.Frame):
             parent=self,
             title="Select STEP Files",
             initialdir=init_dir,
-            filetypes=[
-                ("STEP Files", ("*.step", "*.stp", "*.STEP", "*.STP")),
-                ("All Files", "*.*" if os.name == "nt" else "*"),
-            ],
+            filetypes=STEP_FILETYPES,
         )
         if selected:
             self.queue_files([Path(p) for p in selected])
 
     def _on_remove_selected(self) -> None:
-        if self._running:
-            return
-        selected = sorted((int(iid) for iid in self._tree.selection()), reverse=True)
-        if not selected:
-            self._log_panel.append_log("No rows selected to remove.")
-            return
-        for idx in selected:
-            if 0 <= idx < len(self._items):
-                del self._items[idx]
-        self._refresh_tree()
-        self._update_controls()
-        self._log_panel.append_log(
-            f"Removed {len(selected)} file(s) — {len(self._items)} file(s) queued."
-        )
+        self._remove_selected_rows()
 
     def _on_clear_list(self) -> None:
-        if self._running or not self._items:
-            return
-        count = len(self._items)
-        self._items.clear()
-        self._refresh_tree()
-        self._update_controls()
-        self._log_panel.append_log(f"Cleared {count} file(s) from the queue.")
+        self._clear_all_rows("queue")
 
     # ------------------------------------------------------------------
     # Output viewer integration
@@ -640,9 +562,6 @@ class BatchPanel(tk.Frame):
         )
         self._advance()
 
-    def _active_slots(self) -> list[_WorkerSlot]:
-        return [s for s in self._slots if s.item_idx is not None]
-
     def _clear_slot(self, slot: _WorkerSlot) -> None:
         slot.item_idx = None
         slot.cmd_id = None
@@ -688,36 +607,6 @@ class BatchPanel(tk.Frame):
                 f"[{self._started_count}/{self._total}] {item.path.name}{worker_tag}  —  {item.path.parent}"
             )
             self._submit_slot(slot, idx, "load_step", {"path": str(item.path)})
-
-    def ensure_worker(self) -> CadWorkerClient:
-        """Create the primary persistent CAD worker process on first use (lazy start)."""
-        if not self._slots:
-            self._log_panel.append_log("Starting background CAD worker process...")
-            client = CadWorkerClient()
-            self._slots.append(_WorkerSlot(slot_id=0, client=client))
-            self._worker = client
-            if self._poll_after_id is None:
-                self._poll_after_id = self.after(40, self._poll_worker)
-        return self._slots[0].client
-
-    def _ensure_worker_pool(self, count: int) -> None:
-        """Ensure `count` persistent CAD workers are running with balanced thread budgets."""
-        count = max(1, int(count))
-        budget = threads_per_batch_worker(count)
-        self.ensure_worker()
-        # Update thread budget on any idle existing slots
-        for slot in self._slots[:count]:
-            if slot.item_idx is None:
-                slot.client.set_max_threads(budget)
-        while len(self._slots) < count:
-            sid = len(self._slots)
-            self._log_panel.append_log(
-                f"Starting parallel CAD worker #{sid + 1} (thread budget={budget})..."
-            )
-            client = CadWorkerClient(max_threads=budget)
-            self._slots.append(_WorkerSlot(slot_id=sid, client=client))
-        if self._poll_after_id is None:
-            self._poll_after_id = self.after(40, self._poll_worker)
 
     def _submit_slot(
         self, slot: _WorkerSlot, item_idx: int, cmd_name: str, payload: dict[str, Any]
@@ -771,14 +660,7 @@ class BatchPanel(tk.Frame):
         )
 
     def stop(self) -> None:
-        if not self._running or self._stop_requested:
-            return
-        self._stop_requested = True
-        for slot in self._slots:
-            if slot.item_idx is not None:
-                slot.client.request_cancel()
-        self._update_controls()
-        self._log_panel.append_log(
+        self._stop_active_workers(
             "Stop requested — aborting active file(s); remaining files will be skipped."
         )
 
@@ -864,46 +746,9 @@ class BatchPanel(tk.Frame):
     # ------------------------------------------------------------------
 
     def _poll_worker(self) -> None:
-        self._poll_after_id = None
-        if not self._slots:
-            return
-        try:
-            if not self.winfo_exists():
-                return
-        except tk.TclError:
-            return
-
-        for slot in list(self._slots):
-            for ev in slot.client.poll_events():
-                if ev.kind == "worker_ready":
-                    tag = f" #{slot.slot_id + 1}" if slot.slot_id > 0 else ""
-                    self._log_panel.append_log(f"✔ Background CAD worker{tag} ready")
-                elif ev.kind == "progress":
-                    cmd_id, frac, msg = ev.payload
-                    if cmd_id == slot.cmd_id and self._running:
-                        self._on_progress(frac, msg, slot=slot)
-                elif ev.kind == "done":
-                    cmd_id, cmd_name, res = ev.payload
-                    if cmd_name == "configure_threads":
-                        continue
-                    if cmd_id != slot.cmd_id or not self._running:
-                        continue
-                    self._handle_stage_done(cmd_name, res, slot=slot)
-                elif ev.kind == "cancelled":
-                    cmd_id, _cmd_name, msg = ev.payload
-                    if cmd_id != slot.cmd_id or not self._running:
-                        continue
-                    self._handle_cancelled(msg, slot=slot)
-                elif ev.kind in ("error", "crashed"):
-                    cmd_id = ev.payload[0]
-                    if cmd_id != slot.cmd_id or not self._running:
-                        continue
-                    self._handle_failure(
-                        ev.payload[2], crashed=(ev.kind == "crashed"), slot=slot
-                    )
-
-        if self._slots:
-            self._poll_after_id = self.after(40, self._poll_worker)
+        self._poll_worker_slots(
+            on_done=lambda cmd_name, res, slot: self._handle_stage_done(cmd_name, res, slot=slot)
+        )
 
     def _handle_stage_done(
         self, cmd_name: str, res: Any, slot: Optional[_WorkerSlot] = None
@@ -1039,20 +884,3 @@ class BatchPanel(tk.Frame):
                 self._finish_batch(stopped=True)
         else:
             self._advance()
-
-    # ------------------------------------------------------------------
-    # Shutdown
-    # ------------------------------------------------------------------
-
-    def shutdown(self) -> None:
-        """Stop polling and cleanly terminate all batch CAD worker processes."""
-        if self._poll_after_id is not None:
-            try:
-                self.after_cancel(self._poll_after_id)
-            except Exception:
-                pass
-            self._poll_after_id = None
-        for slot in self._slots:
-            slot.client.shutdown()
-        self._slots.clear()
-        self._worker = None

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+import threading
 from typing import Optional
 
 import numpy as np
 
 from simple_3d_step.core.occt_compat import default_ray_threads
+from simple_3d_step.core.shape_ops import orthonormal_basis
 from simple_3d_step.core.tessellation import TessellatedAssembly, tessellate_assembly
 from simple_3d_step.models import (
     AssemblyModel,
@@ -36,10 +38,8 @@ def _fibonacci_sphere(n: int) -> np.ndarray:
     idx = np.arange(n, dtype=np.float64) + 0.5
     phi = np.arccos(1.0 - 2.0 * idx / n)
     theta = np.pi * (1.0 + 5.0 ** 0.5) * idx
-    x = np.sin(phi) * np.cos(theta)
-    y = np.sin(phi) * np.sin(theta)
-    z = np.cos(phi)
-    vecs = np.column_stack([x, y, z])
+    sin_phi = np.sin(phi)
+    vecs = np.column_stack([sin_phi * np.cos(theta), sin_phi * np.sin(theta), np.cos(phi)])
     norms = np.linalg.norm(vecs, axis=1, keepdims=True)
     return vecs / np.maximum(norms, 1e-12)
 
@@ -54,20 +54,10 @@ def _fibonacci_hemisphere(k: int) -> np.ndarray:
     return np.column_stack([r * np.cos(theta), r * np.sin(theta), z])
 
 
-def _orthonormal_basis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return two unit vectors (u, v) orthogonal to unit vector `axis`."""
-    up = np.array([0.0, 0.0, 1.0]) if abs(axis[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
-    u = np.cross(up, axis)
-    u /= max(float(np.linalg.norm(u)), 1e-12)
-    v = np.cross(axis, u)
-    v /= max(float(np.linalg.norm(v)), 1e-12)
-    return u, v
-
-
 def _align_hemisphere_to_normals(
     normals: np.ndarray, hemi_local: np.ndarray
 ) -> np.ndarray:
-    """Rotate local +Z hemisphere directions (K, 3) to each normal (M, 3) -> (M, K, 3)."""
+    """Rotate local +Z hemisphere directions (K, 3) to each normal (M, 3) -> (M * K, 3)."""
     m = len(normals)
     up = np.where(
         np.abs(normals[:, 2:3]) < 0.9,
@@ -79,7 +69,6 @@ def _align_hemisphere_to_normals(
     v = np.cross(normals, u)
     v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
 
-    # (M, K, 3) = u[:, None, :] * hx + v[:, None, :] * hy + n[:, None, :] * hz
     hx = hemi_local[None, :, 0:1]
     hy = hemi_local[None, :, 1:2]
     hz = hemi_local[None, :, 2:3]
@@ -150,15 +139,29 @@ def analyze_visibility(
     n_rays_per_view = len(gu_disk)
     step = (2.0 * radius) / max(res - 1, 1)
 
-    tri_hit_counts = np.zeros(n_tris, dtype=np.int32)
     n_views = len(view_dirs)
+    tri_hit_counts = np.zeros(n_tris, dtype=np.int32)
 
-    def _cast_pass1_view(v_idx: int) -> np.ndarray:
+    # Thread-local hit accumulators avoid 162 main-thread bincount array copies & GIL contention
+    tls = threading.local()
+    tls_buffers: list[np.ndarray] = []
+    tls_lock = threading.Lock()
+
+    def _get_thread_buf() -> np.ndarray:
+        buf = getattr(tls, "counts", None)
+        if buf is None:
+            buf = np.zeros(n_tris, dtype=np.int64)
+            tls.counts = buf
+            with tls_lock:
+                tls_buffers.append(buf)
+        return buf
+
+    def _cast_pass1_view(v_idx: int) -> None:
         if cancel_check and cancel_check():
             raise InterruptedError("Operation cancelled by user.")
         v_pos = view_dirs[v_idx]
         ray_dir = -v_pos
-        u, v = _orthonormal_basis(ray_dir)
+        u, v = orthonormal_basis(ray_dir)
         # Golden-ratio sub-pixel jitter per view avoids aliasing thin features
         jx = (((v_idx * 0.61803398875) % 1.0) - 0.5) * step
         jy = (((v_idx * 0.38196601125) % 1.0) - 0.5) * step
@@ -175,27 +178,26 @@ def analyze_visibility(
             ray_origins=origins,
             ray_directions=directions,
         )
-        return raw_hits[raw_hits >= 0]
+        valid_hits = raw_hits[raw_hits >= 0]
+        if len(valid_hits) > 0:
+            buf = _get_thread_buf()
+            buf += np.bincount(valid_hits, minlength=n_tris)
 
     use_pool = n_workers > 1 and n_views > 1
     executor: Optional[ThreadPoolExecutor] = (
         ThreadPoolExecutor(max_workers=min(n_workers, n_views)) if use_pool else None
     )
     try:
+        prog_step = max(1, n_views // 20)
         if executor is not None:
             futures = [executor.submit(_cast_pass1_view, v_idx) for v_idx in range(n_views)]
             done_views = 0
-            prog_step = max(1, n_views // 20)
             for fut in as_completed(futures):
                 if cancel_check and cancel_check():
                     for pending in futures:
                         pending.cancel()
                     raise InterruptedError("Operation cancelled by user.")
-                hit_tris = fut.result()
-                if len(hit_tris) > 0:
-                    tri_hit_counts += np.bincount(hit_tris, minlength=n_tris).astype(
-                        np.int32, copy=False
-                    )
+                fut.result()
                 done_views += 1
                 if progress_cb and (done_views % prog_step == 0 or done_views == n_views):
                     frac = 0.40 + 0.40 * (done_views / n_views)
@@ -207,19 +209,19 @@ def analyze_visibility(
             for v_idx in range(n_views):
                 if cancel_check and cancel_check():
                     raise InterruptedError("Operation cancelled by user.")
-                if progress_cb and (v_idx % max(1, n_views // 20) == 0 or v_idx == n_views - 1):
+                if progress_cb and (v_idx % prog_step == 0 or v_idx == n_views - 1):
                     frac = 0.40 + 0.40 * ((v_idx + 1) / n_views)
                     progress_cb(frac, f"Pass 1 external ray casting ({v_idx + 1}/{n_views} views)...")
-                hit_tris = _cast_pass1_view(v_idx)
-                if len(hit_tris) > 0:
-                    tri_hit_counts += np.bincount(hit_tris, minlength=n_tris).astype(
-                        np.int32, copy=False
-                    )
+                _cast_pass1_view(v_idx)
+
+        for buf in tls_buffers:
+            tri_hit_counts += buf.astype(np.int32, copy=False)
 
         # Aggregate Pass 1 results per part and per B-Rep face
         part_visible_faces: dict[int, set[int]] = {}
         borderline_parts: list[int] = []
         pass2_threshold = max(config.min_visible_ratio * 2.5, 0.025)
+        cauchy_factor = 4.0 * (step * step) / max(n_views, 1)
 
         for part in assembly.parts:
             s, e = tessellated.part_tri_slices.get(part.part_id, (0, 0))
@@ -242,12 +244,12 @@ def analyze_visibility(
             part_hits = int(np.sum(p_hits))
             part.ray_hits = part_hits
             # Cauchy integral geometry estimate of true exposed surface area (invariant to large triangles)
-            cauchy_vis_area = 4.0 * part_hits * (step * step) / max(n_views, 1)
+            cauchy_vis_area = part_hits * cauchy_factor
             est_vis_area = min(hit_tri_area, cauchy_vis_area)
             part.visible_area_ratio = (
                 min(1.0, est_vis_area / total_area) if total_area > 1e-12 else 0.0
             )
-            vis_fids = set(int(fid) for fid in np.unique(p_fids[hit_mask]))
+            vis_fids: set[int] = set(np.unique(p_fids[hit_mask]).tolist())
             part_visible_faces[part.part_id] = vis_fids
             part.visible_face_count = len(vis_fids)
             part.escape_ratio = 0.0
@@ -302,14 +304,14 @@ def analyze_visibility(
                 if escaped > 0:
                     escaped_per_sample = (~hit_any).reshape(n_samples, n_hemi).any(axis=1)
                     escaped_fids = tessellated.tri_face_id[sampled_global[escaped_per_sample]]
-                    part_visible_faces[pid].update(int(fid) for fid in np.unique(escaped_fids))
+                    part_visible_faces[pid].update(np.unique(escaped_fids).tolist())
                     part.visible_face_count = len(part_visible_faces[pid])
 
             n_jobs = len(pass2_jobs)
+            prog_step2 = max(1, n_jobs // 15)
             if executor is not None and n_jobs > 1:
                 p2_futs = [executor.submit(_cast_pass2_job, j) for j in pass2_jobs]
                 done_p2 = 0
-                prog_step2 = max(1, n_jobs // 15)
                 for fut in as_completed(p2_futs):
                     if cancel_check and cancel_check():
                         for pending in p2_futs:
@@ -327,7 +329,7 @@ def analyze_visibility(
                 for b_idx, job in enumerate(pass2_jobs):
                     if cancel_check and cancel_check():
                         raise InterruptedError("Operation cancelled by user.")
-                    if progress_cb and (b_idx % max(1, n_jobs // 15) == 0 or b_idx == n_jobs - 1):
+                    if progress_cb and (b_idx % prog_step2 == 0 or b_idx == n_jobs - 1):
                         frac = 0.80 + 0.17 * ((b_idx + 1) / max(n_jobs, 1))
                         progress_cb(
                             frac,

@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from OCP.Bnd import Bnd_Box
 from OCP.BRepAdaptor import BRepAdaptor_Surface
-from OCP.BRepBndLib import BRepBndLib
-from OCP.BRepGProp import BRepGProp
 from OCP.GeomAbs import (
     GeomAbs_BSplineSurface,
     GeomAbs_Cone,
@@ -14,13 +11,18 @@ from OCP.GeomAbs import (
     GeomAbs_Sphere,
     GeomAbs_Torus,
 )
-from OCP.GProp import GProp_GProps
 from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS_Shape
 
 from simple_3d_step.core.occt_compat import make_brep_check_analyzer, to_face
+from simple_3d_step.core.shape_ops import (
+    count_subshapes,
+    shape_bbox,
+    shape_signed_volume,
+    shape_surface_area,
+)
 from simple_3d_step.models import ValidationReport
 
 
@@ -52,16 +54,8 @@ def validate_shape(shape: TopoDS_Shape) -> ValidationReport:
             warnings=["Resulting shape is empty."],
         )
 
-    def _count(shape_type) -> int:
-        c = 0
-        exp = TopExp_Explorer(shape, shape_type)
-        while exp.More():
-            c += 1
-            exp.Next()
-        return c
-
-    solid_count = _count(TopAbs_SOLID)
-    shell_count = _count(TopAbs_SHELL)
+    solid_count = count_subshapes(shape, TopAbs_SOLID)
+    shell_count = count_subshapes(shape, TopAbs_SHELL)
 
     face_count = 0
     face_types: dict[str, int] = {}
@@ -82,32 +76,15 @@ def validate_shape(shape: TopoDS_Shape) -> ValidationReport:
         fb = ShapeAnalysis_FreeBounds(shape)
         for compound in (fb.GetClosedWires(), fb.GetOpenWires()):
             if not compound.IsNull():
-                exp_e = TopExp_Explorer(compound, TopAbs_EDGE)
-                while exp_e.More():
-                    free_edge_count += 1
-                    exp_e.Next()
+                free_edge_count += count_subshapes(compound, TopAbs_EDGE)
     except Exception as exc:
         warnings.append(f"Free-edge check warning: {exc}")
 
-    vol_props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, vol_props)
-    volume = float(vol_props.Mass())
-
-    surf_props = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(shape, surf_props)
-    surface_area = abs(float(surf_props.Mass()))
-
-    box = Bnd_Box()
-    BRepBndLib.Add_s(shape, box, False)
-    if box.IsVoid():
-        bbox_size = (0.0, 0.0, 0.0)
-    else:
-        pmin, pmax = box.CornerMin(), box.CornerMax()
-        bbox_size = (
-            float(pmax.X() - pmin.X()),
-            float(pmax.Y() - pmin.Y()),
-            float(pmax.Z() - pmin.Z()),
-        )
+    volume = shape_signed_volume(shape)
+    surface_area = shape_surface_area(shape)
+    bmin, bmax = shape_bbox(shape)
+    sz = bmax - bmin
+    bbox_size = (float(sz[0]), float(sz[1]), float(sz[2]))
 
     analyzer = make_brep_check_analyzer(shape, geom_controls=True, parallel=True)
     brep_valid = bool(analyzer.IsValid())

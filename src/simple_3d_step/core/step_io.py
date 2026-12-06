@@ -5,14 +5,14 @@ from __future__ import annotations
 import math
 import shutil
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
-from OCP.Bnd import Bnd_Box
-from OCP.BRep import BRep_Builder, BRep_Tool
-from OCP.BRepBndLib import BRepBndLib
+from OCP.BRep import BRep_Builder
 from OCP.BRepGProp import BRepGProp
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
 from OCP.BRepTools import BRepTools
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
@@ -29,7 +29,7 @@ from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDF import TDF_Label, TDF_Tool
 from OCP.TDocStd import TDocStd_Document
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID
+from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS_Compound, TopoDS_Shape
@@ -45,10 +45,16 @@ from OCP.XCAFDoc import (
 
 from simple_3d_step.core.occt_compat import (
     LabelSequence as TDF_LabelSequence,
-    to_edge,
+    ShapeIndexedMap,
+    silence_occt_info_console,
     to_face,
-    to_shell,
     to_solid,
+)
+from simple_3d_step.core.shape_ops import (
+    compute_shape_props as _compute_shape_props,
+    extract_solids_and_free_shells as _extract_solids_and_free_shells,
+    min_non_degenerated_edge_length,
+    shape_bbox as _compute_shape_bbox,
 )
 
 from simple_3d_step.models import (
@@ -74,67 +80,66 @@ def _get_label_name(label: TDF_Label) -> str:
     return ""
 
 
-def _compute_shape_bbox(shape: TopoDS_Shape) -> tuple[np.ndarray, np.ndarray]:
-    """Compute axis-aligned bounding box (min, max) of a TopoDS_Shape."""
-    box = Bnd_Box()
-    BRepBndLib.Add_s(shape, box, False)
-    if box.IsVoid():
-        return np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
-    pmin = box.CornerMin()
-    pmax = box.CornerMax()
-    return (
-        np.array([pmin.X(), pmin.Y(), pmin.Z()], dtype=np.float64),
-        np.array([pmax.X(), pmax.Y(), pmax.Z()], dtype=np.float64),
-    )
+def _label_entry(lbl: TDF_Label) -> str:
+    """Return canonical OCAF label entry string (e.g. ``'0:1:1:1'``)."""
+    s = TCollection_AsciiString()
+    TDF_Tool.Entry_s(lbl, s)
+    return s.ToCString()
 
 
-def _compute_shape_props(shape: TopoDS_Shape) -> tuple[float, float, int]:
-    """Return (volume, surface_area, face_count) for a shape."""
-    vol_props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, vol_props)
-    volume = abs(float(vol_props.Mass()))
-
-    surf_props = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(shape, surf_props)
-    area = abs(float(surf_props.Mass()))
-
-    face_count = 0
-    exp = TopExp_Explorer(shape, TopAbs_FACE)
-    while exp.More():
-        face_count += 1
-        exp.Next()
-
-    return volume, area, face_count
-
-
-def _extract_solids_and_free_shells(shape: TopoDS_Shape) -> list[TopoDS_Shape]:
-    """Extract individual solids (and any free shells not inside solids) from a shape."""
-    items: list[TopoDS_Shape] = []
-    exp_solid = TopExp_Explorer(shape, TopAbs_SOLID)
-    while exp_solid.More():
-        items.append(to_solid(exp_solid.Current()))
-        exp_solid.Next()
-
-    # Collect free shells not belonging to any solid
-    exp_shell = TopExp_Explorer(shape, TopAbs_SHELL, TopAbs_SOLID)
-    while exp_shell.More():
-        items.append(to_shell(exp_shell.Current()))
-        exp_shell.Next()
-
-    return items
-
-
-def _ensure_ascii_read_path(path: Path) -> tuple[Path, Optional[Path]]:
-    """If path contains non-ASCII chars, copy to a temp ASCII path for OCCT safety."""
-    path_str = str(path.resolve())
+def _detect_xcaf_unit(default: str = "MM") -> str:
+    """Read active OCCT XSTEP cascade length unit (default ``'MM'``)."""
     try:
-        path_str.encode("ascii")
-        return path.resolve(), None
+        u = Interface_Static.CVal_s("xstep.cascade.unit")
+        if u:
+            return str(u).strip().upper()
+    except Exception:
+        pass
+    return default
+
+
+@contextmanager
+def _ascii_safe_read_path(path: Path) -> Iterator[Path]:
+    """Yield an ASCII-safe filesystem path for OCCT STEP readers, cleaning up any temp copy."""
+    resolved = path.resolve()
+    try:
+        str(resolved).encode("ascii")
+        yield resolved
+        return
     except UnicodeEncodeError:
-        tmp_dir = Path(tempfile.mkdtemp(prefix="s3d_read_"))
-        tmp_file = tmp_dir / f"input{path.suffix or '.step'}"
-        shutil.copy2(path, tmp_file)
-        return tmp_file, tmp_dir
+        pass
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="s3d_read_"))
+    try:
+        tmp_file = tmp_dir / f"input{resolved.suffix or '.step'}"
+        shutil.copy2(resolved, tmp_file)
+        yield tmp_file
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _write_step_with_ascii_fallback(
+    dest: Path,
+    write_fn: Callable[[str], Any],
+    error_prefix: str = "Failed to write STEP file",
+) -> None:
+    """Invoke an OCCT STEP writer on ``dest``, falling back to a temp ASCII file on Unicode paths."""
+    dest_str = str(dest)
+    try:
+        dest_str.encode("ascii")
+        status = write_fn(dest_str)
+        if status != IFSelect_RetDone:
+            raise RuntimeError(f"{error_prefix} (status={status}): {dest}")
+    except UnicodeEncodeError:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="s3d_write_"))
+        try:
+            tmp_file = tmp_dir / "output.step"
+            status = write_fn(str(tmp_file))
+            if status != IFSelect_RetDone:
+                raise RuntimeError(f"{error_prefix} (status={status}): {dest}")
+            shutil.copy2(tmp_file, dest)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def load_step_assembly(
@@ -150,8 +155,8 @@ def load_step_assembly(
     if progress_cb:
         progress_cb(0.05, f"Reading STEP file: {source_path.name}")
 
-    read_path, tmp_dir = _ensure_ascii_read_path(source_path)
-    try:
+    silence_occt_info_console()
+    with _ascii_safe_read_path(source_path) as read_path:
         app = XCAFApp_Application.GetApplication_s()
         doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
         app.InitDocument(doc)
@@ -174,18 +179,8 @@ def load_step_assembly(
 
         if not reader.Transfer(doc):
             raise RuntimeError(f"Failed to transfer STEP XCAF document: {source_path.name}")
-    finally:
-        if tmp_dir and tmp_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    # Detect length unit (default MM)
-    unit = "MM"
-    try:
-        u = Interface_Static.CVal_s("xstep.cascade.unit")
-        if u:
-            unit = str(u).strip().upper()
-    except Exception:
-        pass
+    unit = _detect_xcaf_unit("MM")
 
     shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     root_labels = TDF_LabelSequence()
@@ -199,39 +194,72 @@ def load_step_assembly(
     full_compound = TopoDS_Compound()
     compound_builder.MakeCompound(full_compound)
 
-    def _add_leaf_shapes(base_name: str, path_str: str, shape: TopoDS_Shape) -> None:
-        if shape.IsNull():
+    # Cache invariant per-prototype-label sub-shape mass properties (volume, area, face_count)
+    # so repeated assembly occurrences (bolts, bearings, pins) skip redundant BRepGProp passes.
+    proto_leaf_cache: dict[str, list[tuple[TopoDS_Shape, bool, float, float, int]]] = {}
+
+    def _add_leaf_label(
+        label: TDF_Label,
+        parent_loc: TopLoc_Location,
+        base_name: str,
+        path_str: str,
+    ) -> None:
+        entry_key = _label_entry(label)
+        cached = proto_leaf_cache.get(entry_key)
+        if cached is None:
+            raw_shape = XCAFDoc_ShapeTool.GetShape_s(label)
+            if raw_shape.IsNull():
+                proto_leaf_cache[entry_key] = []
+                return
+            raw_subs = _extract_solids_and_free_shells(raw_shape)
+            cached = []
+            for raw_sub in raw_subs:
+                if cancel_check and cancel_check():
+                    raise InterruptedError("Operation cancelled by user.")
+                vol, area, face_cnt = _compute_shape_props(raw_sub)
+                if face_cnt == 0:
+                    continue
+                cached.append((raw_sub, raw_sub.ShapeType() == TopAbs_SOLID, vol, area, face_cnt))
+            proto_leaf_cache[entry_key] = cached
+
+        if not cached:
             return
-        sub_shapes = _extract_solids_and_free_shells(shape)
-        if not sub_shapes:
-            return
-        total_sub = len(sub_shapes)
-        for idx, sub in enumerate(sub_shapes, start=1):
+
+        scale = 1.0
+        if not parent_loc.IsIdentity():
+            try:
+                sf = abs(float(parent_loc.Transformation().ScaleFactor()))
+                if sf > 1e-12 and abs(sf - 1.0) > 1e-6:
+                    scale = sf
+            except Exception:
+                scale = 1.0
+        vol_scale = scale ** 3 if scale != 1.0 else 1.0
+        area_scale = scale ** 2 if scale != 1.0 else 1.0
+
+        total_sub = len(cached)
+        for idx, (raw_sub, is_solid, vol, area, face_cnt) in enumerate(cached, start=1):
             if cancel_check and cancel_check():
                 raise InterruptedError("Operation cancelled by user.")
+            placed = raw_sub.Located(parent_loc.Multiplied(raw_sub.Location()))
             part_name = base_name if total_sub == 1 else f"{base_name} [Body {idx}]"
             full_path = path_str if total_sub == 1 else f"{path_str} [Body {idx}]"
-            vol, area, face_cnt = _compute_shape_props(sub)
-            bmin, bmax = _compute_shape_bbox(sub)
-            if face_cnt == 0:
-                continue
+            bmin, bmax = _compute_shape_bbox(placed)
             part_id = len(parts)
-            is_solid = sub.ShapeType() == TopAbs_SOLID
             parts.append(
                 PartNode(
                     part_id=part_id,
                     name=part_name,
                     assembly_path=full_path,
-                    shape=sub,
+                    shape=placed,
                     solid_count=1 if is_solid else 0,
                     face_count=face_cnt,
-                    volume=vol,
-                    surface_area=area,
+                    volume=vol * vol_scale,
+                    surface_area=area * area_scale,
                     bbox_min=bmin,
                     bbox_max=bmax,
                 )
             )
-            compound_builder.Add(full_compound, sub)
+            compound_builder.Add(full_compound, placed)
 
     def _traverse(label: TDF_Label, parent_loc: TopLoc_Location, path_parts: list[str]) -> None:
         if cancel_check and cancel_check():
@@ -260,11 +288,7 @@ def load_step_assembly(
             return
 
         # Leaf simple shape or compound part
-        shape = XCAFDoc_ShapeTool.GetShape_s(label)
-        if not shape.IsNull():
-            # Apply accumulated assembly transform
-            placed = shape.Located(parent_loc.Multiplied(shape.Location()))
-            _add_leaf_shapes(node_name, " / ".join(current_path), placed)
+        _add_leaf_label(label, parent_loc, node_name, " / ".join(current_path))
 
     identity_loc = TopLoc_Location()
     for i in range(1, root_labels.Length() + 1):
@@ -321,6 +345,8 @@ def save_shape_to_step(
     dest = Path(output_path).resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
 
+    silence_occt_info_console()
+
     # Remove any cached mesh triangulations before STEP export
     BRepTools.Clean_s(shape)
 
@@ -338,17 +364,7 @@ def save_shape_to_step(
     # edge length (when >= 1e-5) so Parasolid/SolidWorks never collapses valid short edges.
     avg_tol = float(ShapeAnalysis_ShapeTolerance().Tolerance(shape, 0))
     clamped_prec = max(1e-5, min(1e-3, avg_tol))
-    min_edge_len = float("inf")
-    exp_e = TopExp_Explorer(shape, TopAbs_EDGE)
-    while exp_e.More():
-        ed = to_edge(exp_e.Current())
-        if not BRep_Tool.Degenerated_s(ed):
-            lp = GProp_GProps()
-            BRepGProp.LinearProperties_s(ed, lp)
-            elen = abs(float(lp.Mass()))
-            if 0.0 < elen < min_edge_len:
-                min_edge_len = elen
-        exp_e.Next()
+    min_edge_len = min_non_degenerated_edge_length(shape)
     if min_edge_len < float("inf") and 0.5 * min_edge_len >= 1e-5:
         clamped_prec = min(clamped_prec, 0.5 * min_edge_len)
     Interface_Static.SetIVal_s("write.precision.mode", 2)
@@ -361,23 +377,7 @@ def save_shape_to_step(
     )
     writer.Transfer(shape, transfer_mode)
 
-    dest_str = str(dest)
-    try:
-        dest_str.encode("ascii")
-        status = writer.Write(dest_str)
-        if status != IFSelect_RetDone:
-            raise RuntimeError(f"Failed to write STEP file (status={status}): {dest}")
-    except UnicodeEncodeError:
-        tmp_dir = Path(tempfile.mkdtemp(prefix="s3d_write_"))
-        try:
-            tmp_file = tmp_dir / "output.step"
-            status = writer.Write(str(tmp_file))
-            if status != IFSelect_RetDone:
-                raise RuntimeError(f"Failed to write STEP file (status={status}): {dest}")
-            shutil.copy2(tmp_file, dest)
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
+    _write_step_with_ascii_fallback(dest, writer.Write, "Failed to write STEP file")
     return dest
 
 
@@ -635,8 +635,8 @@ def load_pcb_assembly(
     if progress_cb:
         progress_cb(0.05, f"Reading PCB STEP (with colors): {source_path.name}")
 
-    read_path, tmp_dir = _ensure_ascii_read_path(source_path)
-    try:
+    silence_occt_info_console()
+    with _ascii_safe_read_path(source_path) as read_path:
         app = XCAFApp_Application.GetApplication_s()
         doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
         app.InitDocument(doc)
@@ -659,17 +659,8 @@ def load_pcb_assembly(
 
         if not reader.Transfer(doc):
             raise RuntimeError(f"Failed to transfer STEP XCAF document: {source_path.name}")
-    finally:
-        if tmp_dir and tmp_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    unit = "MM"
-    try:
-        u = Interface_Static.CVal_s("xstep.cascade.unit")
-        if u:
-            unit = str(u).strip().upper()
-    except Exception:
-        pass
+    unit = _detect_xcaf_unit("MM")
 
     shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     color_tool = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
@@ -685,11 +676,6 @@ def load_pcb_assembly(
         tuple[str, Optional[RGBColor]],
         list[tuple[TopoDS_Shape, bool, float, float, int, Optional[RGBColor], list[tuple[RGBColor, float]], str]],
     ] = {}
-
-    def _label_entry(lbl: TDF_Label) -> str:
-        s = TCollection_AsciiString()
-        TDF_Tool.Entry_s(lbl, s)
-        return s.ToCString()
 
     def _collect_bodies(
         label: TDF_Label,
@@ -1036,6 +1022,8 @@ def save_colored_assembly_to_step(
     dest = Path(output_path).resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
 
+    silence_occt_info_console()
+
     effective_schema = (schema or "AP214").upper()
     if preserve_colors and effective_schema == "AP203":
         effective_schema = "AP214"
@@ -1054,26 +1042,34 @@ def save_colored_assembly_to_step(
     max_avg_tol = 1e-5
     identity = TopLoc_Location()
     proto_cache: dict[tuple, TDF_Label] = {}
+    inspected_shapes = ShapeIndexedMap()
+    # XCAF AddShape() deduplicates identical TShapes onto one PRODUCT label; track which
+    # unplaced shapes are already registered so differently named components sharing a
+    # cached prototype receive their own (shallow-copied) label instead of being renamed.
+    registered_shapes = ShapeIndexedMap()
+
+    def _add_named_proto(sh: TopoDS_Shape) -> TDF_Label:
+        if registered_shapes.FindIndex(sh) != 0:
+            sh = BRepBuilderAPI_Copy(sh, False, False).Shape()
+        registered_shapes.Add(sh)
+        return shape_tool.AddShape(sh, False)
 
     def _inspect_shape_precision(sh: TopoDS_Shape) -> None:
         nonlocal min_edge_len, max_avg_tol
-        BRepTools.Clean_s(sh)
+        unplaced = sh if sh.Location().IsIdentity() else sh.Located(identity)
+        if inspected_shapes.FindIndex(unplaced) != 0:
+            return
+        inspected_shapes.Add(unplaced)
+        BRepTools.Clean_s(unplaced)
         try:
-            avg_tol = float(ShapeAnalysis_ShapeTolerance().Tolerance(sh, 0))
+            avg_tol = float(ShapeAnalysis_ShapeTolerance().Tolerance(unplaced, 0))
             if avg_tol > max_avg_tol:
                 max_avg_tol = avg_tol
         except Exception:
             pass
-        exp_e = TopExp_Explorer(sh, TopAbs_EDGE)
-        while exp_e.More():
-            ed = to_edge(exp_e.Current())
-            if not BRep_Tool.Degenerated_s(ed):
-                lp = GProp_GProps()
-                BRepGProp.LinearProperties_s(ed, lp)
-                elen = abs(float(lp.Mass()))
-                if 0.0 < elen < min_edge_len:
-                    min_edge_len = elen
-            exp_e.Next()
+        elen = min_non_degenerated_edge_length(unplaced)
+        if elen < min_edge_len:
+            min_edge_len = elen
 
     def _unwrap_single_solid(sh: TopoDS_Shape) -> TopoDS_Shape:
         """Unwrap a 1-solid Compound (from Fuse / UnifySameDomain) to a plain TopoDS_Solid for clean XCAF coloring."""
@@ -1139,7 +1135,7 @@ def save_colored_assembly_to_step(
             if proto_label is None:
                 proto_sh = _unwrap_single_solid(part.proto_shape)
                 _inspect_shape_precision(proto_sh)
-                proto_label = shape_tool.AddShape(proto_sh, False)
+                proto_label = _add_named_proto(proto_sh)
                 TDataStd_Name.Set_s(proto_label, TCollection_ExtendedString(flat_name))
                 _apply_color(proto_label, part.color)
                 proto_cache[named_proto_key] = proto_label
@@ -1158,7 +1154,7 @@ def save_colored_assembly_to_step(
                 comp_loc = identity
 
             _inspect_shape_precision(sh_proto)
-            proto_label = shape_tool.AddShape(sh_proto, False)
+            proto_label = _add_named_proto(sh_proto)
             TDataStd_Name.Set_s(proto_label, TCollection_ExtendedString(flat_name))
             _apply_color(proto_label, part.color)
 
@@ -1184,21 +1180,5 @@ def save_colored_assembly_to_step(
     if not writer.Transfer(doc, STEPControl_AsIs):
         raise RuntimeError(f"Failed to transfer colored PCB assembly to STEP: {dest}")
 
-    dest_str = str(dest)
-    try:
-        dest_str.encode("ascii")
-        status = writer.Write(dest_str)
-        if status != IFSelect_RetDone:
-            raise RuntimeError(f"Failed to write PCB STEP file (status={status}): {dest}")
-    except UnicodeEncodeError:
-        tmp_dir = Path(tempfile.mkdtemp(prefix="s3d_pcb_write_"))
-        try:
-            tmp_file = tmp_dir / "output.step"
-            status = writer.Write(str(tmp_file))
-            if status != IFSelect_RetDone:
-                raise RuntimeError(f"Failed to write PCB STEP file (status={status}): {dest}")
-            shutil.copy2(tmp_file, dest)
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
+    _write_step_with_ascii_fallback(dest, writer.Write, "Failed to write PCB STEP file")
     return dest
