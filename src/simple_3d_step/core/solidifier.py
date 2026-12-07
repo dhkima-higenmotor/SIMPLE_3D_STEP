@@ -26,7 +26,8 @@ from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepLProp import BRepLProp_SLProps
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
-from OCP.GeomAbs import GeomAbs_Cylinder, GeomAbs_Sphere, GeomAbs_Torus
+from OCP.BRepTools import BRepTools
+from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Sphere, GeomAbs_Torus
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.ShapeFix import ShapeFix_Shape, ShapeFix_Solid
@@ -67,14 +68,18 @@ from simple_3d_step.core.shape_ops import (
     shape_signed_volume as _shape_volume,
 )
 from simple_3d_step.core.step_healing import (
+    _CrossKernelAudit,
     _ManifoldAudit,
+    _audit_cross_kernel_solid,
     _audit_prs_closed_meshing,
     _clean_micro_sliver_faces,
     _collapse_sub_precision_edges,
     _count_internal_edges,
     _count_lacking_wires,
+    _count_orientation_mismatched_edges,
     _count_parasolid_micro_defects,
     _count_self_intersecting_wires,
+    _find_outer_touching_hole_faces,
     _heal_mesh_blocking_faces,
     _heal_non_manifold_topology,
     _heal_self_intersecting_wires,
@@ -82,12 +87,16 @@ from simple_3d_step.core.step_healing import (
     _normalize_via_step_3d_curves,
     _purge_final_closed_void_shells,
     _remove_closed_void_shells,
-    _reproject_insane_face_pcurves,
+    _repair_bad_face_orientations,
     _repair_wrapping_face_grid,
+    _reproject_insane_face_pcurves,
     _sanitize_for_step_compat,
+    _split_lacking_periodic_faces,
+    _split_outer_touching_holes,
     _split_tangent_pinch_wire_faces,
     _split_thin_two_edge_lenses,
     _truncate_degenerate_cone_apexes,
+    _verify_and_repair_cross_kernel_solid,
 )
 from simple_3d_step.core.tessellation import (
     TessellatedAssembly,
@@ -275,6 +284,8 @@ def _fuse_two_safe(
     s1: TopoDS_Shape,
     s2: TopoDS_Shape,
     fuzzy_schedule: tuple[float, ...] = (0.0, 5e-5, 1e-4, 1e-3, 5e-3),
+    *,
+    base_int_hint: Optional[int] = None,
 ) -> Optional[TopoDS_Shape]:
     """Precision-first B-Rep Fuse with strict volume-preservation and internal-edge guards."""
     v1 = abs(_shape_volume(s1))
@@ -285,6 +296,7 @@ def _fuse_two_safe(
     best_res: Optional[TopoDS_Shape] = None
     best_int = 0
     best_valid = False
+    base_int: Optional[int] = base_int_hint
 
     for fz in fuzzy_schedule:
         try:
@@ -304,6 +316,13 @@ def _fuse_two_safe(
                         int_cnt = _count_internal_edges(res, outer_only=True)
                         if int_cnt == 0:
                             return res
+                        if base_int is None:
+                            base_int = (
+                                _count_internal_edges(s1, outer_only=True)
+                                + _count_internal_edges(s2, outer_only=True)
+                            )
+                        if int_cnt <= base_int:
+                            return res
                         best_res = res
                         best_int = int_cnt
                         best_valid = bool(
@@ -321,7 +340,7 @@ def _fuse_two_safe(
                             best_res = res
                             best_int = int_cnt
                             best_valid = cand_valid
-                            if best_int == 0:
+                            if base_int is not None and best_int <= base_int:
                                 return best_res
                         continue
                     return res
@@ -374,12 +393,34 @@ def _batch_fuse_safe(
         res0 = _run_batch(0.0)
         if res0 is not None:
             sols0 = _extract_solids(res0)
-            m0 = _inspect_manifold_topology(res0, outer_only=True)
+            debris_vol_tol = min(1e-3, max_v * 1e-6)
+
+            def _audit_meaningful(sh: TopoDS_Shape, sols: list[TopoDS_Solid]) -> _ManifoldAudit:
+                if len(sols) <= 1:
+                    return _inspect_manifold_topology(sh, outer_only=True)
+                meaningful = [s for s in sols if _shape_volume(s) >= debris_vol_tol]
+                if not meaningful or len(meaningful) == len(sols):
+                    return _inspect_manifold_topology(sh, outer_only=True)
+                if len(meaningful) == 1:
+                    return _inspect_manifold_topology(meaningful[0], outer_only=True)
+                b_m = BRep_Builder()
+                comp_m = TopoDS_Compound()
+                b_m.MakeCompound(comp_m)
+                for s_m in meaningful:
+                    b_m.Add(comp_m, s_m)
+                return _inspect_manifold_topology(comp_m, outer_only=True)
+
+            m0 = _audit_meaningful(res0, sols0)
+            base_int = (
+                sum(_count_internal_edges(s, outer_only=True) for s in shapes)
+                if m0.internal_edge_count > 0
+                else 0
+            )
             best_res = res0
             best_fz = 0.0
             best_score = (m0.internal_edge_count, m0.sub_parasolid_count, len(m0.nm_edges))
 
-            if m0.internal_edge_count > 0 or m0.sub_parasolid_count > 0:
+            if m0.internal_edge_count > base_int or m0.sub_parasolid_count > 0:
                 brep_ok0 = bool(
                     make_brep_check_analyzer(res0, geom_controls=False, parallel=True).IsValid()
                 )
@@ -394,13 +435,13 @@ def _batch_fuse_safe(
                     )
                     if brep_ok0 and not brep_ok_c:
                         continue
-                    mc = _inspect_manifold_topology(cand, outer_only=True)
+                    mc = _audit_meaningful(cand, _extract_solids(cand))
                     cand_score = (mc.internal_edge_count, mc.sub_parasolid_count, len(mc.nm_edges))
                     if cand_score < best_score:
                         best_res = cand
                         best_fz = fz
                         best_score = cand_score
-                        if best_score[0] == 0 and best_score[1] == 0:
+                        if best_score[0] <= base_int and best_score[1] == 0:
                             break
 
             best_sols = _extract_solids(best_res)
@@ -512,14 +553,22 @@ def _batch_fuse_safe(
 # Containment & Hidden Internal Pin Bridging
 # ---------------------------------------------------------------------------
 
-def _is_solid_inside(inner: TopoDS_Solid, outer: TopoDS_Solid) -> bool:
+def _is_solid_inside(
+    inner: TopoDS_Solid,
+    outer: TopoDS_Solid,
+    *,
+    outer_classifier: Optional[BRepClass3d_SolidClassifier] = None,
+    outer_bbox: Optional[tuple[np.ndarray, np.ndarray]] = None,
+) -> bool:
     """Return True ONLY if `inner` solid is completely enclosed inside `outer` solid."""
     in_min, in_max = _shape_bbox(inner)
-    out_min, out_max = _shape_bbox(outer)
+    out_min, out_max = outer_bbox if outer_bbox is not None else _shape_bbox(outer)
     if np.any(in_min < out_min - 1e-2) or np.any(in_max > out_max + 1e-2):
         return False
 
-    classifier = BRepClass3d_SolidClassifier(outer)
+    classifier = (
+        outer_classifier if outer_classifier is not None else BRepClass3d_SolidClassifier(outer)
+    )
 
     vmap = ShapeIndexedMap()
     TopExp.MapShapes_s(inner, TopAbs_VERTEX, vmap)
@@ -583,73 +632,91 @@ def _connect_floating_islands(
     if not islands or max_gap_mm <= 0.0:
         return main_solid, islands
 
-    all_bridge_shapes: list[TopoDS_Shape] = [main_solid] + list(islands)
+    main_vol_init = abs(_shape_volume(main_solid))
+    debris_vol_tol = min(1e-3, main_vol_init * 1e-6)
+
+    # Pre-filter degenerate zero-thickness slivers and inverted negative-volume void pockets
+    unbridgeable: list[TopoDS_Solid] = []
+    island_records: list[dict] = []
+    shapes_to_mesh: list[TopoDS_Shape] = []
+    for isl in islands:
+        vol_i = _shape_volume(isl)
+        bmin_i, bmax_i = _shape_bbox(isl)
+        min_dim_i = float(np.min(bmax_i - bmin_i))
+        if vol_i < debris_vol_tol or min_dim_i < 1e-4:
+            unbridgeable.append(isl)
+            continue
+        BRepTools.Clean_s(isl)
+        shapes_to_mesh.append(isl)
+        island_records.append(
+            {
+                "solid": isl,
+                "vol": vol_i,
+                "bmin": bmin_i,
+                "bmax": bmax_i,
+                "min_dim": min_dim_i,
+                "int_edges": _count_internal_edges(isl, outer_only=True),
+            }
+        )
+
+    if not island_records:
+        return main_solid, unbridgeable
+
+    # Clean stale mixed-deflection triangulations before meshing (prevents OCCT 8 200s+ mesh blowup)
+    BRepTools.Clean_s(main_solid)
+    all_init_shapes: list[TopoDS_Shape] = [main_solid] + shapes_to_mesh
     mesh_shapes_in_parallel_buckets(
-        all_bridge_shapes, [0.25] * len(all_bridge_shapes), cancel_check=cancel_check
+        all_init_shapes, [0.25] * len(all_init_shapes), cancel_check=cancel_check
     )
 
-    mv, mf, _, _ = extract_shape_triangles(main_solid)
-    if len(mv) == 0 or len(mf) == 0:
-        return main_solid, islands
-    main_mesh = trimesh.Trimesh(vertices=mv, faces=mf, process=False)
-    main_tree = cKDTree(mv)
-    cl_main = BRepClass3d_SolidClassifier(main_solid)
-    main_bmin, main_bmax = _shape_bbox(main_solid)
+    pending: list[dict] = []
+    for rec in island_records:
+        iv, ifaces, _, _ = extract_shape_triangles(rec["solid"])
+        if len(iv) == 0 or len(ifaces) == 0:
+            continue
+        rec["iv"] = iv
+        rec["mesh"] = trimesh.Trimesh(vertices=iv, faces=ifaces, process=False)
+        rec["classifier"] = BRepClass3d_SolidClassifier(rec["solid"])
+        pending.append(rec)
+
+    if not pending:
+        return main_solid, unbridgeable
 
     dirs_26 = _26_unit_directions()
     rim_angles = np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False)
     rim_cos = np.cos(rim_angles)
     rim_sin = np.sin(rim_angles)
 
-    remaining: list[TopoDS_Solid] = []
     connected = 0
 
-    for idx_isl, isl in enumerate(islands):
-        if cancel_check and cancel_check():
-            raise InterruptedError("Operation cancelled by user.")
-        if _is_solid_inside(isl, main_solid):
-            continue
-
-        bmin_i, bmax_i = _shape_bbox(isl)
+    def _find_ranked_pin_candidates(
+        rec: dict,
+        main_mesh: trimesh.Trimesh,
+        main_tree: cKDTree,
+        mv: np.ndarray,
+        main_bmin: np.ndarray,
+        main_bmax: np.ndarray,
+    ) -> tuple[bool, list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]]]:
+        """Return (is_touching, ranked_pin_candidates) for one island against current main_solid."""
+        bmin_i = rec["bmin"]
+        bmax_i = rec["bmax"]
         bbox_gap = float(
             np.linalg.norm(
                 np.maximum(0.0, np.maximum(bmin_i - main_bmax, main_bmin - bmax_i))
             )
         )
         if bbox_gap > max_gap_mm + 0.1:
-            remaining.append(isl)
-            continue
+            return False, []
 
-        iv, ifaces, _, _ = extract_shape_triangles(isl)
-        if len(iv) == 0 or len(ifaces) == 0:
-            continue
-        isl_mesh = trimesh.Trimesh(vertices=iv, faces=ifaces, process=False)
-
+        iv = rec["iv"]
+        isl_mesh = rec["mesh"]
         dists, idxs = main_tree.query(iv, k=1, workers=-1)
         best_i = int(np.argmin(dists))
         min_dist = float(dists[best_i])
-
         if min_dist < 1e-4:
-            fused = _fuse_two_safe(main_solid, isl)
-            if fused is not None:
-                sols = _extract_solids(fused)
-                if len(sols) == 1:
-                    main_solid, _, _ = _remove_closed_void_shells(sols[0])
-                    connected += 1
-                    if idx_isl + 1 < len(islands):
-                        mesh_shapes_in_parallel_buckets([main_solid], [0.25], cancel_check=cancel_check)
-                        mv, mf, _, _ = extract_shape_triangles(main_solid)
-                        if len(mv) > 0 and len(mf) > 0:
-                            main_mesh = trimesh.Trimesh(vertices=mv, faces=mf, process=False)
-                            main_tree = cKDTree(mv)
-                            cl_main = BRepClass3d_SolidClassifier(main_solid)
-                            main_bmin, main_bmax = _shape_bbox(main_solid)
-                    continue
-            remaining.append(isl)
-            continue
+            return True, []
 
         raw_cands: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = []
-
         try:
             icents = isl_mesh.triangles_center
             inorms = isl_mesh.face_normals
@@ -710,8 +777,7 @@ def _connect_floating_islands(
                 kd_added += 1
 
         if not raw_cands:
-            remaining.append(isl)
-            continue
+            return False, []
 
         raw_cands.sort(key=lambda c: (-1 if c[4] >= 0.5 else 0, c[3]))
         dedup_cands: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = []
@@ -750,114 +816,362 @@ def _connect_floating_islands(
                 dedup_cands[ci][3],
             ),
         )
+        return False, [dedup_cands[ci] for ci in ranked_indices[:24]]
 
-        min_dim = float(np.min(bmax_i - bmin_i))
-        comb_bmin = np.minimum(main_bmin, bmin_i) - 0.05
-        comb_bmax = np.maximum(main_bmax, bmax_i) + 0.05
-        cl_isl = BRepClass3d_SolidClassifier(isl)
+    def _build_pin_for_candidate(
+        rec: dict,
+        cand: tuple[np.ndarray, np.ndarray, np.ndarray, float, float],
+        main_mesh: trimesh.Trimesh,
+        cl_main: BRepClass3d_SolidClassifier,
+        comb_bmin: np.ndarray,
+        comb_bmax: np.ndarray,
+        r_schedule: list[float],
+    ) -> Optional[TopoDS_Solid]:
+        p_isl, p_main, unit_v, _dist_len, _align = cand
+        isl_mesh = rec["mesh"]
+        cl_isl = rec["classifier"]
+        min_dim = rec["min_dim"]
 
-        r_schedule = sorted(
-            {
-                round(r, 3)
-                for r in (min(0.60, max(0.20, min_dim * 0.18)), 0.45, 0.30, 0.20)
-                if r >= 0.18
-            },
-            reverse=True,
-        )
+        depth_isl = _ray_exit_depth(isl_mesh, p_isl, -unit_v, fallback=min(1.0, min_dim))
+        depth_main = _ray_exit_depth(main_mesh, p_main, unit_v, fallback=1.0)
+        pen_isl = min(0.80, max(0.12, 0.45 * depth_isl))
+        pen_main = min(0.80, max(0.12, 0.45 * depth_main))
 
-        bridged_ok = False
-        for ci in ranked_indices[:24]:
-            p_isl, p_main, unit_v, _dist_len, _align = dedup_cands[ci]
+        start = p_isl - unit_v * pen_isl
+        end = p_main + unit_v * pen_main
 
-            depth_isl = _ray_exit_depth(isl_mesh, p_isl, -unit_v, fallback=min(1.0, min_dim))
-            depth_main = _ray_exit_depth(main_mesh, p_main, unit_v, fallback=1.0)
-            pen_isl = min(0.80, max(0.12, 0.45 * depth_isl))
-            pen_main = min(0.80, max(0.12, 0.45 * depth_main))
-
+        cl_isl.Perform(gp_Pnt(float(start[0]), float(start[1]), float(start[2])), 1e-4)
+        if cl_isl.State() != TopAbs_IN:
+            pen_isl = min(0.15, 0.35 * depth_isl)
             start = p_isl - unit_v * pen_isl
-            end = p_main + unit_v * pen_main
-
             cl_isl.Perform(gp_Pnt(float(start[0]), float(start[1]), float(start[2])), 1e-4)
             if cl_isl.State() != TopAbs_IN:
-                pen_isl = min(0.15, 0.35 * depth_isl)
-                start = p_isl - unit_v * pen_isl
-                cl_isl.Perform(gp_Pnt(float(start[0]), float(start[1]), float(start[2])), 1e-4)
-                if cl_isl.State() != TopAbs_IN:
-                    continue
+                return None
 
+        cl_main.Perform(gp_Pnt(float(end[0]), float(end[1]), float(end[2])), 1e-4)
+        if cl_main.State() != TopAbs_IN:
+            pen_main = min(0.15, 0.35 * depth_main)
+            end = p_main + unit_v * pen_main
             cl_main.Perform(gp_Pnt(float(end[0]), float(end[1]), float(end[2])), 1e-4)
             if cl_main.State() != TopAbs_IN:
-                pen_main = min(0.15, 0.35 * depth_main)
-                end = p_main + unit_v * pen_main
-                cl_main.Perform(gp_Pnt(float(end[0]), float(end[1]), float(end[2])), 1e-4)
-                if cl_main.State() != TopAbs_IN:
-                    continue
+                return None
 
-            u_vec, w_vec = _make_orthonormal_basis(unit_v)
-            chosen_r: Optional[float] = None
-            for cand_r in r_schedule:
-                cap_ok = True
-                for c_ang, s_ang in zip(rim_cos, rim_sin):
-                    off = cand_r * (c_ang * u_vec + s_ang * w_vec)
-                    ps = start + off
-                    pe = end + off
-                    if (
-                        np.any(ps < comb_bmin)
-                        or np.any(ps > comb_bmax)
-                        or np.any(pe < comb_bmin)
-                        or np.any(pe > comb_bmax)
-                    ):
-                        cap_ok = False
-                        break
-                    cl_isl.Perform(gp_Pnt(float(ps[0]), float(ps[1]), float(ps[2])), 1e-4)
-                    if cl_isl.State() != TopAbs_IN:
-                        cap_ok = False
-                        break
-                    cl_main.Perform(gp_Pnt(float(pe[0]), float(pe[1]), float(pe[2])), 1e-4)
-                    if cl_main.State() != TopAbs_IN:
-                        cap_ok = False
-                        break
-                if cap_ok:
-                    chosen_r = cand_r
+        u_vec, w_vec = _make_orthonormal_basis(unit_v)
+        chosen_r: Optional[float] = None
+        for cand_r in r_schedule:
+            ps_list: list[np.ndarray] = []
+            pe_list: list[np.ndarray] = []
+            cap_ok = True
+            for c_ang, s_ang in zip(rim_cos, rim_sin):
+                off = cand_r * (c_ang * u_vec + s_ang * w_vec)
+                ps = start + off
+                pe = end + off
+                if (
+                    np.any(ps < comb_bmin)
+                    or np.any(ps > comb_bmax)
+                    or np.any(pe < comb_bmin)
+                    or np.any(pe > comb_bmax)
+                ):
+                    cap_ok = False
                     break
+                ps_list.append(ps)
+                pe_list.append(pe)
+            if not cap_ok:
+                continue
+            # Check cheap island classifier on all 8 rim points before expensive main_solid classifier
+            for ps in ps_list:
+                cl_isl.Perform(gp_Pnt(float(ps[0]), float(ps[1]), float(ps[2])), 1e-4)
+                if cl_isl.State() != TopAbs_IN:
+                    cap_ok = False
+                    break
+            if not cap_ok:
+                continue
+            for pe in pe_list:
+                cl_main.Perform(gp_Pnt(float(pe[0]), float(pe[1]), float(pe[2])), 1e-4)
+                if cl_main.State() != TopAbs_IN:
+                    cap_ok = False
+                    break
+            if cap_ok:
+                chosen_r = cand_r
+                break
 
-            if chosen_r is None:
+        if chosen_r is None:
+            return None
+
+        total_len = float(np.linalg.norm(end - start))
+        if total_len <= 1e-4:
+            return None
+        return BRepPrimAPI_MakeCylinder(
+            gp_Ax2(
+                gp_Pnt(float(start[0]), float(start[1]), float(start[2])),
+                gp_Dir(float(unit_v[0]), float(unit_v[1]), float(unit_v[2])),
+            ),
+            chosen_r,
+            total_len,
+        ).Solid()
+
+    max_waves = 8
+    for wave in range(max_waves):
+        if not pending:
+            break
+        if cancel_check and cancel_check():
+            raise InterruptedError("Operation cancelled by user.")
+
+        if wave > 0:
+            BRepTools.Clean_s(main_solid)
+            mesh_shapes_in_parallel_buckets([main_solid], [0.25], cancel_check=cancel_check)
+
+        mv, mf, _, _ = extract_shape_triangles(main_solid)
+        if len(mv) == 0 or len(mf) == 0:
+            break
+        main_mesh = trimesh.Trimesh(vertices=mv, faces=mf, process=False)
+        main_tree = cKDTree(mv)
+        cl_main = BRepClass3d_SolidClassifier(main_solid)
+        main_bmin, main_bmax = _shape_bbox(main_solid)
+
+        wave_items: list[
+            tuple[dict, Optional[TopoDS_Solid], Optional[TopoDS_Solid], list, list[float], np.ndarray, np.ndarray]
+        ] = []
+        wave_bboxes: list[tuple[np.ndarray, np.ndarray]] = []
+        deferred: list[dict] = []
+
+        for rec in pending:
+            if cancel_check and cancel_check():
+                raise InterruptedError("Operation cancelled by user.")
+            isl = rec["solid"]
+            if _is_solid_inside(
+                isl, main_solid, outer_classifier=cl_main, outer_bbox=(main_bmin, main_bmax)
+            ):
                 continue
 
-            total_len = float(np.linalg.norm(end - start))
-            if total_len <= 1e-4:
+            # If a larger sub-assembly island already queued in this wave sits within max_gap_mm
+            # of this island's bbox, defer this island to the next wave so it can bridge cleanly
+            # onto that adjacent sub-assembly instead of shooting a long pin through/grazing it.
+            bmin_i, bmax_i = rec["bmin"], rec["bmax"]
+            if any(
+                float(
+                    np.linalg.norm(
+                        np.maximum(0.0, np.maximum(bmin_i - wb_max, wb_min - bmax_i))
+                    )
+                )
+                <= max_gap_mm
+                for wb_min, wb_max in wave_bboxes
+            ):
+                deferred.append(rec)
                 continue
-            pin = BRepPrimAPI_MakeCylinder(
-                gp_Ax2(
-                    gp_Pnt(float(start[0]), float(start[1]), float(start[2])),
-                    gp_Dir(float(unit_v[0]), float(unit_v[1]), float(unit_v[2])),
-                ),
-                chosen_r,
-                total_len,
-            ).Solid()
 
-            step1 = _fuse_two_safe(main_solid, pin)
-            if step1 is not None:
-                step2 = _fuse_two_safe(step1, isl)
-                if step2 is not None:
-                    sols = _extract_solids(step2)
-                    if len(sols) == 1:
-                        main_solid, _, _ = _remove_closed_void_shells(sols[0])
-                        connected += 1
-                        bridged_ok = True
-                        if idx_isl + 1 < len(islands):
-                            mesh_shapes_in_parallel_buckets([main_solid], [0.25], cancel_check=cancel_check)
-                            mv, mf, _, _ = extract_shape_triangles(main_solid)
-                            if len(mv) > 0 and len(mf) > 0:
-                                main_mesh = trimesh.Trimesh(vertices=mv, faces=mf, process=False)
-                                main_tree = cKDTree(mv)
-                                cl_main = BRepClass3d_SolidClassifier(main_solid)
-                                main_bmin, main_bmax = _shape_bbox(main_solid)
+            is_touching, ranked_cands = _find_ranked_pin_candidates(
+                rec, main_mesh, main_tree, mv, main_bmin, main_bmax
+            )
+            if is_touching:
+                wave_items.append((rec, None, None, [], [], main_bmin, main_bmax))
+                wave_bboxes.append((bmin_i, bmax_i))
+                continue
+            if not ranked_cands:
+                deferred.append(rec)
+                continue
+
+            min_dim = rec["min_dim"]
+            comb_bmin = np.minimum(main_bmin, rec["bmin"]) - 0.05
+            comb_bmax = np.maximum(main_bmax, rec["bmax"]) + 0.05
+            r_schedule = sorted(
+                {
+                    round(r, 3)
+                    for r in (min(0.60, max(0.20, min_dim * 0.18)), 0.45, 0.30, 0.20)
+                    if r >= 0.18
+                },
+                reverse=True,
+            )
+
+            pin_solid: Optional[TopoDS_Solid] = None
+            pin_isl_solid: Optional[TopoDS_Solid] = None
+            used_idx = -1
+            for ci, cand in enumerate(ranked_cands):
+                cand_pin = _build_pin_for_candidate(
+                    rec, cand, main_mesh, cl_main, comb_bmin, comb_bmax, r_schedule
+                )
+                if cand_pin is None:
+                    continue
+                # Validate cheap tiny (isl, pin) fusion first (~0.02s) so broken pins/slivers
+                # never poison the full main_solid batch boolean or trigger slow retries.
+                fused_pi = _fuse_two_safe(
+                    isl, cand_pin, fuzzy_schedule=(0.0, 1e-4), base_int_hint=rec["int_edges"]
+                )
+                if fused_pi is not None:
+                    pi_sols = _extract_solids(fused_pi)
+                    if len(pi_sols) == 1:
+                        pin_solid = cand_pin
+                        pin_isl_solid = pi_sols[0]
+                        used_idx = ci
                         break
 
-        if not bridged_ok:
-            remaining.append(isl)
+            if pin_isl_solid is not None:
+                wave_items.append(
+                    (
+                        rec,
+                        pin_solid,
+                        pin_isl_solid,
+                        ranked_cands[used_idx + 1 :],
+                        r_schedule,
+                        comb_bmin,
+                        comb_bmax,
+                    )
+                )
+                wave_bboxes.append((bmin_i, bmax_i))
+            else:
+                deferred.append(rec)
 
+        if not wave_items:
+            pending = deferred
+            break
+
+        wave_connected = 0
+
+        # Fast path: fuse all pre-validated wave (isl+pin) combos into main_solid in ONE parallel batch
+        batch_ok = False
+        if len(wave_items) >= 2:
+            try:
+                v_main = abs(_shape_volume(main_solid))
+                v_tools = sum(
+                    abs(_shape_volume(combo)) if combo is not None else rec["vol"]
+                    for rec, _pin, combo, *_ in wave_items
+                )
+                min_exp = v_main - max(0.5, v_tools * 0.01)
+                max_exp = (v_main + v_tools) * 1.01 + 1.0
+                base_int_wave = _count_internal_edges(main_solid, outer_only=True) + sum(
+                    _count_internal_edges(combo, outer_only=True)
+                    if combo is not None
+                    else rec["int_edges"]
+                    for rec, _pin, combo, *_ in wave_items
+                )
+                main_valid_before = bool(
+                    make_brep_check_analyzer(main_solid, geom_controls=False, parallel=True).IsValid()
+                )
+
+                args = ShapeList()
+                args.Append(main_solid)
+                tools = ShapeList()
+                for rec, _pin, combo, *_ in wave_items:
+                    tools.Append(combo if combo is not None else rec["solid"])
+
+                fuse = BRepAlgoAPI_Fuse()
+                fuse.SetArguments(args)
+                fuse.SetTools(tools)
+                fuse.SetRunParallel(True)
+                fuse.SetNonDestructive(True)
+                fuse.Build()
+                if fuse.IsDone() and not fuse.Shape().IsNull():
+                    res = fuse.Shape()
+                    sols = _extract_solids(res)
+                    vr = abs(_shape_volume(res))
+                    if len(sols) == 1 and min_exp <= vr <= max_exp:
+                        int_cnt = _count_internal_edges(res, outer_only=True)
+                        res_valid = bool(
+                            make_brep_check_analyzer(res, geom_controls=False, parallel=True).IsValid()
+                        )
+                        if (
+                            int_cnt <= base_int_wave + len(wave_items)
+                            and not (main_valid_before and not res_valid)
+                        ):
+                            main_solid, _, _ = _remove_closed_void_shells(sols[0])
+                            connected += len(wave_items)
+                            wave_connected = len(wave_items)
+                            batch_ok = True
+            except Exception:
+                batch_ok = False
+
+        if not batch_ok:
+            # Sequential fallback using pre-fused (isl+pin) combos (halves full main_solid booleans)
+            main_int = _count_internal_edges(main_solid, outer_only=True)
+            for rec, pin, combo, rest_cands, r_schedule, comb_bmin, comb_bmax in wave_items:
+                if cancel_check and cancel_check():
+                    raise InterruptedError("Operation cancelled by user.")
+                isl = rec["solid"]
+                isl_int = rec["int_edges"]
+                bridged_ok = False
+
+                if combo is None:
+                    fused = _fuse_two_safe(
+                        main_solid,
+                        isl,
+                        fuzzy_schedule=(0.0, 1e-4),
+                        base_int_hint=main_int + isl_int,
+                    )
+                    if fused is not None:
+                        sols = _extract_solids(fused)
+                        if len(sols) == 1:
+                            main_solid, _, _ = _remove_closed_void_shells(sols[0])
+                            main_int = _count_internal_edges(main_solid, outer_only=True)
+                            connected += 1
+                            wave_connected += 1
+                            bridged_ok = True
+                else:
+                    combos_to_try: list[tuple[Optional[TopoDS_Solid], TopoDS_Solid]] = [(pin, combo)]
+                    cand_iter = iter(rest_cands)
+                    main_attempts = 0
+                    while not bridged_ok and main_attempts < 3:
+                        if combos_to_try:
+                            cur_pin, cur_combo = combos_to_try.pop(0)
+                        else:
+                            cur_pin = None
+                            cur_combo = None
+                            for cand in cand_iter:
+                                cand_pin = _build_pin_for_candidate(
+                                    rec, cand, main_mesh, cl_main, comb_bmin, comb_bmax, r_schedule
+                                )
+                                if cand_pin is None:
+                                    continue
+                                fused_pi = _fuse_two_safe(
+                                    isl,
+                                    cand_pin,
+                                    fuzzy_schedule=(0.0, 1e-4),
+                                    base_int_hint=isl_int,
+                                )
+                                if fused_pi is not None:
+                                    pi_sols = _extract_solids(fused_pi)
+                                    if len(pi_sols) == 1:
+                                        cur_pin = cand_pin
+                                        cur_combo = pi_sols[0]
+                                        break
+                            if cur_combo is None:
+                                break
+
+                        main_attempts += 1
+                        step_res = _fuse_two_safe(
+                            main_solid,
+                            cur_combo,
+                            fuzzy_schedule=(0.0, 1e-4),
+                            base_int_hint=main_int + _count_internal_edges(cur_combo, outer_only=True),
+                        )
+                        if (step_res is None or len(_extract_solids(step_res)) != 1) and cur_pin is not None:
+                            step1 = _fuse_two_safe(
+                                main_solid, cur_pin, fuzzy_schedule=(0.0, 1e-4), base_int_hint=main_int
+                            )
+                            if step1 is not None:
+                                step_res = _fuse_two_safe(
+                                    step1,
+                                    isl,
+                                    fuzzy_schedule=(0.0, 1e-4),
+                                    base_int_hint=_count_internal_edges(step1, outer_only=True) + isl_int,
+                                )
+                        if step_res is not None:
+                            sols = _extract_solids(step_res)
+                            if len(sols) == 1:
+                                main_solid, _, _ = _remove_closed_void_shells(sols[0])
+                                main_int = _count_internal_edges(main_solid, outer_only=True)
+                                connected += 1
+                                wave_connected += 1
+                                bridged_ok = True
+                                break
+
+                if not bridged_ok:
+                    deferred.append(rec)
+
+        pending = deferred
+        if wave_connected == 0:
+            break
+
+    remaining: list[TopoDS_Solid] = [rec["solid"] for rec in pending] + unbridgeable
     if connected > 0:
         logs.append(f"Bridged {connected} clearance-separated outer part(s) via hidden internal B-Rep pins")
 
@@ -1020,14 +1334,27 @@ def simplify_assembly_to_single_solid(
 
     final_solids.sort(key=lambda s: -abs(_shape_volume(s)))
 
-    # Prune any solids strictly swallowed inside a larger filled solid
+    # Prune any solids strictly swallowed inside a larger filled solid (cache classifiers)
     surviving: list[TopoDS_Solid] = []
+    surviving_cache: list[tuple[TopoDS_Solid, tuple[np.ndarray, np.ndarray], Optional[BRepClass3d_SolidClassifier]]] = []
     swallowed = 0
     for s in final_solids:
-        if any(_is_solid_inside(s, big) for big in surviving):
+        s_box = _shape_bbox(s)
+        is_swallowed = False
+        for idx_b, (big, big_box, big_cl) in enumerate(surviving_cache):
+            if np.any(s_box[0] < big_box[0] - 1e-2) or np.any(s_box[1] > big_box[1] + 1e-2):
+                continue
+            if big_cl is None:
+                big_cl = BRepClass3d_SolidClassifier(big)
+                surviving_cache[idx_b] = (big, big_box, big_cl)
+            if _is_solid_inside(s, big, outer_classifier=big_cl, outer_bbox=big_box):
+                is_swallowed = True
+                break
+        if is_swallowed:
             swallowed += 1
         else:
             surviving.append(s)
+            surviving_cache.append((s, s_box, None))
     if swallowed > 0:
         logs.append(f"Removed {swallowed} residual solid(s) fully enclosed inside the filled body")
 
@@ -1067,6 +1394,14 @@ def simplify_assembly_to_single_solid(
             progress_cb(0.91, "Merging coplanar/co-cylindrical faces (UnifySameDomain)...")
         try:
             rep_before = validate_shape(final_shape)
+            m_before = _inspect_manifold_topology(final_shape)
+            mism_before = m_before.mismatched_ori_edges
+            touch_before: Optional[int] = None
+
+            # Protect spheres, tori, and cones so UnifySameDomain merges coplanar planes and
+            # coaxial cylinders cleanly without fusing periodic cones that Stage 7 immediately
+            # re-splits or creating outer-touching pinch holes on conical transitions.
+            protect_types = (GeomAbs_Sphere, GeomAbs_Torus, GeomAbs_Cone)
             unifier = ShapeUpgrade_UnifySameDomain(final_shape, True, True, False)
             protected_edges = ShapeIndexedMap()
             ef_prot = TopExp_Explorer(final_shape, TopAbs_FACE)
@@ -1076,7 +1411,7 @@ def simplify_assembly_to_single_solid(
                     stype = BRepAdaptor_Surface(f_prot, False).GetType()
                 except Exception:
                     stype = None
-                if stype in (GeomAbs_Sphere, GeomAbs_Torus):
+                if stype in protect_types:
                     ee_prot = TopExp_Explorer(f_prot, TopAbs_EDGE)
                     while ee_prot.More():
                         protected_edges.Add(ee_prot.Current())
@@ -1093,13 +1428,24 @@ def simplify_assembly_to_single_solid(
                     rep_u.solid_count == rep_before.solid_count
                     and rep_u.shell_count <= rep_before.shell_count
                     and rep_u.is_watertight
+                    and not (rep_before.is_valid and not rep_u.is_valid)
                     and abs(rep_u.volume - rep_before.volume) / max(rep_before.volume, 1.0) < 0.01
                     and abs(rep_u.surface_area - rep_before.surface_area) / max(rep_before.surface_area, 1.0) < 0.02
                 ):
-                    final_shape = unified
-                    logs.append(
-                        f"Unified same-domain faces: {rep_before.face_count:,} -> {rep_u.face_count:,} faces"
-                    )
+                    m_u = _inspect_manifold_topology(unified)
+                    if (
+                        len(m_u.nm_edges) <= len(m_before.nm_edges)
+                        and len(m_u.nm_verts) <= len(m_before.nm_verts)
+                        and m_u.mismatched_ori_edges <= mism_before
+                        and m_u.sub_parasolid_count <= m_before.sub_parasolid_count
+                    ):
+                        touch_before = len(_find_outer_touching_hole_faces(final_shape, dist_tol=1e-3))
+                        touch_u = len(_find_outer_touching_hole_faces(unified, dist_tol=1e-3))
+                        if touch_u <= touch_before:
+                            final_shape = unified
+                            logs.append(
+                                f"Unified same-domain faces: {rep_before.face_count:,} -> {rep_u.face_count:,} faces"
+                            )
         except Exception as exc:
             logs.append(f"UnifySameDomain warning (kept original): {exc}")
 
@@ -1111,7 +1457,11 @@ def simplify_assembly_to_single_solid(
     # --- Stage 8: Mandatory Final Closed Void Shell Post-Processing Purge ---
     if progress_cb:
         progress_cb(0.97, "Final post-processing: purging any remaining internal closed shells...")
-    final_shape = _purge_final_closed_void_shells(final_shape, logs)
+    purged_shape = _purge_final_closed_void_shells(final_shape, logs)
+    if not purged_shape.IsSame(final_shape):
+        final_shape = _verify_and_repair_cross_kernel_solid(purged_shape, logs)
+    else:
+        final_shape = purged_shape
 
     if progress_cb:
         progress_cb(0.99, "Validating final single B-Rep solid...")
@@ -1140,7 +1490,9 @@ def simplify_assembly_to_single_solid(
 
 
 __all__ = [
+    "_CrossKernelAudit",
     "_ManifoldAudit",
+    "_audit_cross_kernel_solid",
     "_audit_prs_closed_meshing",
     "_batch_fuse_safe",
     "_clean_micro_sliver_faces",
@@ -1148,9 +1500,11 @@ __all__ = [
     "_connect_floating_islands",
     "_count_internal_edges",
     "_count_lacking_wires",
+    "_count_orientation_mismatched_edges",
     "_count_parasolid_micro_defects",
     "_count_self_intersecting_wires",
     "_extract_solids",
+    "_find_outer_touching_hole_faces",
     "_fuse_two_safe",
     "_heal_mesh_blocking_faces",
     "_heal_non_manifold_topology",
@@ -1160,11 +1514,15 @@ __all__ = [
     "_normalize_via_step_3d_curves",
     "_purge_final_closed_void_shells",
     "_remove_closed_void_shells",
+    "_repair_bad_face_orientations",
     "_sanitize_for_step_compat",
     "_shape_bbox",
     "_shape_volume",
+    "_split_lacking_periodic_faces",
+    "_split_outer_touching_holes",
     "_split_tangent_pinch_wire_faces",
     "_split_thin_two_edge_lenses",
     "_truncate_degenerate_cone_apexes",
+    "_verify_and_repair_cross_kernel_solid",
     "simplify_assembly_to_single_solid",
 ]

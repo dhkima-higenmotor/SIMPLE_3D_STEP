@@ -592,33 +592,20 @@ V' \ge 0.95\,V .
 Fuse 후 솔리드가 둘 이상 남으면, 가까운 아일랜드는 삭제하지 않고 **숨은 내부 핀**으로
 연결합니다. 주 바디 $M$ (최대 부피)과 아일랜드 $I$ 에 대해
 
-**단계 1 — 내부 포함 여부 확인.** $I$ 가 $M$ 안에 완전히 들어 있을 때만 건너뜁니다(`_is_solid_inside`). 즉 바운딩 박스가 중첩되고 무게중심이 `TopAbs_IN` 이며 **동시에** X/Y/Z 극점 및 최대 64개의 균등 샘플링 경계 정점이 모두 `TopAbs_IN`/`TopAbs_ON` 인 경우에만 내부로 판정합니다. 경계 정점 중 단 1개라도 외부(`TopAbs_OUT`, 예: 내부 캐리어 PCB에 붙어 외부 개구부로 돌출된 `XT60` 전원 커넥터)에 있으면 외관 아일랜드로 보존합니다.
+**단계 1 — 사전 필터링 및 내부 포함 여부 확인.** 메싱 전 반전된 음의 체적 공극 아티팩트(`_shape_volume(I) < debris_vol_tol`)와 $10^{-4}\text{ mm}$ 미만 퇴화 슬리버를 먼저 제외합니다. 남은 아일랜드 $I$ 가 $M$ 안에 완전히 들어 있을 때만 건너뜁니다(`_is_solid_inside`, $M$ 의 `BRepClass3d_SolidClassifier` 캐시 재사용). 즉 바운딩 박스가 중첩되고 무게중심이 `TopAbs_IN` 이며 **동시에** X/Y/Z 극점 및 최대 64개의 균등 샘플링 경계 정점이 모두 `TopAbs_IN`/`TopAbs_ON` 인 경우에만 내부로 판정합니다. 경계 정점 중 단 1개라도 외부(`TopAbs_OUT`, 예: 내부 캐리어 PCB에 붙어 외부 개구부로 돌출된 `XT60` 전원 커넥터)에 있으면 외관 아일랜드로 보존합니다.
 
-**단계 2 — 최근접 표면 쌍 탐색.** 테셀레이션된 표면(주 바디와 아일랜드를
-`mesh_shapes_in_parallel_buckets` 로 0.25 mm 일괄 병렬 메싱)에서 최근접 정점 쌍을
-병렬 탐색합니다(`cKDTree.query(..., workers=-1)`).
+**단계 2 — 클린 메쉬 최근접 표면 쌍 탐색 및 가림 순위화.** 재메싱 직전 `BRepTools.Clean_s` 로 혼합 편차 캐시 삼각화를 정화(OCCT 8 에서 새 결합 솔리드 재메싱 시 수백 초 걸리는 병목 방지)한 뒤 `mesh_shapes_in_parallel_buckets` 로 `0.25 mm` 병렬 메싱합니다. `cKDTree.query(..., workers=-1)` 와 표면 법선 광선으로 후보를 찾고, 26방향 하늘 가시성(`sky_frac`)이 낮은 순서로 정렬해 핀이 외부 개구부를 가로지르지 않고 가려진 뒷면 안쪽에 숨도록 선택합니다.
 
 ```math
 d_{\min}=\min_{a\in I,\; b\in M}\left\|a-b\right\|,\qquad
 (a^{\ast},b^{\ast})=\arg\min .
 ```
 
-**단계 3 — 간극 임계값 검사.** $d_{\min} > g_{\max}$ (`max_island_gap_mm`, 기본 3 mm)이면
-아일랜드를 그대로 둡니다(`keep_largest_only` 에 의해 제외되거나, 옵션이 꺼져 있으면
-별도 바디로 남습니다).
+**단계 3 — 간극 임계값 검사 및 웨이브 지연.** $d_{\min} > g_{\max}$ (`max_island_gap_mm`, 기본 3 mm)이면 다음 웨이브로 미루거나(`keep_largest_only` 시 최종 제외) 보류합니다. 또한 현재 웨이브에 이미 등록된 더 큰 서브어셈블리의 바운딩 박스와 $g_{\max}$ 이내로 인접한 소형 파트는 다음 웨이브로 지연(`wave_bboxes`)시켜, 먼저 결합된 서브어셈블리에 짧은 핀으로 깔끔하게 연결되도록 합니다.
 
-**단계 4 — 해석적 핀 브리지 생성.** 그렇지 않으면
-$\hat{\mathbf{u}}=(b^{\ast}-a^{\ast})/d_{\min}$ 방향으로 $a^{\ast}-\hat{\mathbf{u}}p$
-에서 시작하고 양쪽 바디에 모두 파고들도록 길이가 $d_{\min}+2p$ 인 핀을 만듭니다.
+**단계 4 — 해석적 핀 브리지 생성 및 `(island + pin)` 사전 검증.** `cl_main` 보다 가벼운 `cl_isl` 림 검사를 먼저 수행하고, 생성된 원통 핀(반지름 스케줄 `0.18–0.60 mm`)을 소형 아일랜드 $I$ 와 먼저 결합(`~0.02 s`)해 핀 결함이 전체 `main_solid` 배치 불리언을 오염시키지 않도록 사전 검증합니다.
 
-```math
-r = \mathrm{clamp}\!\left(0.28\min\!\left(\dim(I)\right),\;0.3,\;1.5\right),
-\qquad
-p = \mathrm{clamp}\!\left(0.35\min\!\left(\dim(I)\right),\;0.5,\;1.5\right).
-```
-
-**단계 5 — 가드 기반 Fuse 및 공동 제거.** `main + pin` 을 Fuse 한 뒤 `+ island` 를
-Fuse 하고(각각 쌍 가드 적용), 결과가 단일 솔리드인지 확인한 후 공동을 소거합니다.
+**단계 5 — 다중 웨이브 배치 Fuse, 기준선 인식 폴백 및 공동 제거.** 최대 8개 웨이브를 반복하며, 각 웨이브에서 사전 검증된 모든 `(island + pin)` 조합을 **단 1회의 병렬 `BRepAlgoAPI_Fuse`** 로 `main_solid` 에 결합합니다(부피·유효성·`base_int_wave` 내부 엣지 가드 적용). 배치 결합이 실패한 경우에만 사전 결합된 `(island + pin)` 과 `_fuse_two_safe(..., base_int_hint=...)` 순차 폴백으로 전환하며, 결합 후 내부 공동을 소거합니다.
 
 핀은 짧고 가늘며 거의 접촉한 부품 사이의 내부 클리어런스에 놓이므로, 외관 뷰와
 조인트 영역 밖의 단면에서는 보이지 않습니다.
@@ -627,11 +614,13 @@ Fuse 하고(각각 쌍 가드 적용), 결과가 단일 솔리드인지 확인�
 
 `ShapeUpgrade_UnifySameDomain(shape, unifyEdges=True, unifyFaces=True,
 concatBSplines=False)` 는 동일 평면/동일 원통 면과 공유 엣지를 병합합니다(보통 불리언
-분할로 조각난 면을 원래 모델링 면으로 되돌립니다). 이때 베어링 볼(`GeomAbs_Sphere`)이나
-레이스 홈(`GeomAbs_Torus`) 같은 이중 곡률 패치가 360° 닫힌 주기 곡면으로 합쳐지면 3D
-커브 전용 STEP 내보내기 과정에서 극점/이음새 방향이 뒤집혀 서피스로 깨질 수 있으므로,
-모든 구면·토러스 면의 경계 엣지는 `KeepShape` 로 보호합니다. 또한 병합이 병리적으로
-이음새를 다시 열 수 있으므로, 다음 조건을 모두 만족할 때만 결과를 채택합니다.
+분할로 조각난 면을 원래 모델링 면으로 되돌립니다). 이때 구면(`GeomAbs_Sphere`),
+토러스(`GeomAbs_Torus`), 원추(`GeomAbs_Cone`) 패치가 360° 닫힌 주기 곡면으로 합쳐지면
+3D 커브 전용 STEP 내보내기 과정에서 극점/이음새 방향이 뒤집히거나 외곽 접촉 핀치 홀이
+재발할 수 있으므로, 구면·토러스·원추 면의 모든 경계 엣지는 `KeepShape` 로 보호합니다.
+또한 병합이 병리적으로 이음새를 다시 열거나 극미세 엣지를 만들 수 있으므로, 다음 조건을
+모두 만족하고 비매니폴드·동일 방향 불일치(`mismatched_ori_edges`)·sub-Parasolid 엣지·외곽
+접촉 홀 면 수가 악화되지 않을 때만 결과를 채택합니다.
 
 ```math
 \text{solids}'=\text{solids},\qquad
@@ -666,18 +655,21 @@ concatBSplines=False)` 는 동일 평면/동일 원통 면과 공유 엣지를 �
 ### 5.1 엄격한 2-매니폴드 힐링, 원추 꼭짓점 평면화 및 Parasolid 정밀도 보장
 
 1. **Boolean 내부 슬릿·초미세 엣지 가드 (`_batch_fuse_safe`, `_fuse_two_safe`).**
-   정밀 $\text{fuzzy}=0$ 결합 성공 직후 $O(N)$ 외곽 쉘 감사를 통해 `TopAbs_INTERNAL` 엣지와
-   Parasolid 정밀도 미만 엣지($L < 10^{-5}\text{ mm}$)를 점검합니다. 나노미터급 NURBS-원통
-   접선 중첩이나 조립 미세 오차로 이러한 결함이 발생한 경우에만 초정밀
-   $\text{fuzzy} = 5\times 10^{-5}\text{ mm}$ 또는 $10^{-4}\text{ mm}$ 로 재시도하며, `BRepCheck`
-   유효성이 유지되고 결함 지표가 엄격히 감소할 때만 채택합니다.
+   정밀 $\text{fuzzy}=0$ 결합 성공 직후 유효 솔리드($\ge \text{debris\_vol\_tol}$)에 대한 $O(N)$
+   외곽 쉘 감사를 통해 `TopAbs_INTERNAL` 엣지와 Parasolid 정밀도 미만 엣지($L < 10^{-5}\text{ mm}$)를
+   입력 기준선(`base_int`)과 비교 점검합니다. 기존 입력보다 내부 슬릿이 증가했거나
+   sub-Parasolid 엣지가 발생한 경우에만 초정밀 $\text{fuzzy} = 5\times 10^{-5}\text{ mm}$ 또는
+   $10^{-4}\text{ mm}$ 로 재시도하며, `BRepCheck` 유효성이 유지되고 결함 지표가 엄격히 감소할
+   때만 채택하고 `internal <= base_int` 및 `sub_parasolid == 0` 달성 즉시 중단합니다.
 2. **비매니폴드 엣지·정점 힐링 (`_heal_non_manifold_topology`).**
-   주기 곡면 분할 직전, 인접 면이 3개 이상인 비매니폴드 엣지와 인접 면 팬이 2개 이상으로
-   분리된 핀치 정점을 $O(N)$ 탐색으로 검출합니다. 직선(`GeomAbs_Line`) 비매니폴드 엣지는
-   반경 방향 정렬 **6평면 직사각 용접 바**로 치유해 구-원통 접선 공차 팽창을 방지하고,
-   곡선 엣지·핀치 정점은 미세 파이프/구 및 로컬 블록으로 결합합니다. 엔티티가 다수(`>6`)인
-   경우 고속 완화 배치 패스를 우선 적용하며, 내부 공동 제거 및 외향 정렬 후 부피 변화 없이
-   ($<0.01\%$) 엄격한 2-매니폴드 경계를 복원합니다.
+   주기 곡면 분할 직전, `_inspect_manifold_topology`(동일 방향 불일치 `mismatched_ori_edges`
+   동시 집계 및 양끝점 직선 거리 $\left\|p_1-p_2\right\| \le L_{\text{arc}}$ 하한 프루닝으로
+   폐곡선 원형 엣지(`chord=0`)만 정확 적분하고 긴 엣지의 `BRepGProp` 생략)로 인접 면이
+   3개 이상인 비매니폴드 엣지와 인접 면 팬이 2개 이상으로 분리된 핀치 정점을 검출합니다.
+   직선(`GeomAbs_Line`) 비매니폴드 엣지는 반경 방향 정렬 **6평면 직사각 용접 바**로 치유해
+   구-원통 접선 공차 팽창을 방지하고, 곡선 엣지·핀치 정점은 미세 파이프/구 및 로컬 블록으로
+   결합합니다. 엣지 단독 배치 시 중복 정점 모드 반복을 건너뛰고 `validate_shape` 이전에
+   위상 사전 거부를 수행하며, 부피 변화 없이($<0.01\%$) 엄격한 2-매니폴드 경계를 복원합니다.
 3. **특이 원추 꼭짓점 평면화 (`_truncate_degenerate_cone_apexes`).**
    중심 드릴 팁이나 카운터싱크 꼭짓점처럼 반지름 0인 퇴화 꼭짓점(`GeomAbs_Cone` +
    `BRep_Tool.Degenerated_s`)이 존재하면 SolidWorks/Parasolid에서 축을 지나는 단면 절단 시
@@ -729,35 +721,42 @@ write.precision.val     = clamp(avg_tolerance, 1e-5, min(1e-3, 0.5 * min_edge_le
 ### 5.4 메쉬를 막는 슬리버, 핀치 와이어와 클리핑 캡핑
 
 OCCT 의 음영 솔리드 탐색은 뷰어 편차에서 **단 하나의 면이라도** NULL 삼각화를 내면
-솔리드를 *Opened* 로 분류합니다. 반환 전 `_clean_micro_sliver_faces` 가 0-면적 또는
-$10^{-4}\text{ mm}^2$ 미만 퇴화 슬리버(`ShapeFix_FixSmallFace`, `2.5e-3`–`5e-3 mm`)를
-사전 정리하고, `_split_thin_two_edge_lenses` 가 2~4엣지 고종횡비 초박형 곡면 크레센트
-($A / L_{\max} < 0.06\text{ mm}$, 종횡비 $> 80$)의 긴 곡선 엣지를 4분할합니다.
+솔리드를 *Opened* 로 분류합니다. 메싱 감사 전 `_clean_micro_sliver_faces` 가 1-ring 국소
+패치 `ShapeFix_FixSmallFace` + `BRepBuilderAPI_Sewing` 으로 0-면적 또는 $10^{-4}\text{ mm}^2$
+미만 퇴화 슬리버를 주변 정상 미세 필렛 손상 없이 정밀 제거하고(필요 시 전체 형상 및
+`BRepAlgoAPI_Defeaturing` 폴백), `_split_outer_touching_holes` 가 3D 외곽 엣지 `Bnd_Box`
+컬링 기반 `_find_outer_touching_hole_faces` 로 탐지한 주기 곡면 외곽 접촉 홀(정밀 `UIso`
+자오선 분할) 및 평면 핀치 홀을 일괄 분할하며, `_split_lacking_periodic_faces` 가 잔여
+`CheckLacking` 2D 이음새 결함을 해결하고, `_split_thin_two_edge_lenses` 가 2~4엣지 고종횡비
+초박형 곡면 크레센트($A / L_{\max} < 0.06\text{ mm}$, 종횡비 $> 80$)의 긴 곡선 엣지를 4분할합니다.
 
-이어서 `_audit_prs_closed_meshing` 이 CAD Assistant 의 편차 프로파일을 재현합니다.
+이어서 `_audit_prs_closed_meshing` 이 CAD Assistant 1.6 의 기본 메싱 파라미터
+(`Deflection=0.001, Relative=True, Angle=20°, MinSize=0.1 mm, InternalVerticesMode=True,
+ControlSurfaceDeflection=True`)를 포함한 편차 프로파일을 재현합니다.
 
 ```math
-(\text{relative},\ \text{angular}) \in \{(0.001,0.50),\ (0.001,0.35)\},
+(\text{relative},\ \text{angular}) \in \{(0.001,0.50),\ (0.001,0.35),\ (0.001,20^\circ,\ \text{MinSize}=0.1)\},
 \qquad
 (\text{absolute},\ \text{angular}) \in \{(0.001,\ldots,0.004)\,L_{\max},\ 0.35\}.
 ```
 
 모든 프로파일에서 실패한 면이 0개이면 실제 미세 형상을 건드리지 않고 즉시 반환합니다.
 실패한 면이 있을 때만 유효성·워터타이트·공동·부피·비매니폴드·최대 엣지 공차 가드 아래에서
-다섯 단계 복구를 순서대로 수행합니다.
+기하 오차 0.0 mm 핀치 분할을 우선 적용한 뒤 다섯 단계 복구를 수행합니다.
 
-**Step A — 점진적 정밀 슬리버 제거.** `ShapeFix_FixSmallFace` 를
-$(10^{-3},\, 5\times 10^{-3},\, 1.5\times 10^{-2})\text{ mm}$ 순으로 보수적으로 적용하며,
-미메싱 면이 실제로 줄어들고 최대 엣지 공차가 $\max(1.25\,\tau_{\max},\, 10^{-3}\text{ mm})$
-이내로 유지될 때만 채택합니다.
-
-**Step B — 내접 홀 및 단일 와이어 핀치 허리 분할.** 실패한 평면에는 내부 원형 홀이
-외곽 경계와 한 점 $p_{\text{pinch}}$ 에서 내접($\mathrm{dist} < 10^{-2}\text{ mm}$)하거나,
+**Step A — 내접 홀 및 단일 와이어 핀치 허리 분할 (기하 오차 0.0 mm).** 실패한 평면에는
+내부 원형 홀이 외곽 경계와 한 점 $p_{\text{pinch}}$ 에서 내접($\mathrm{dist} < 10^{-2}\text{ mm}$)하거나,
 단일 외곽 와이어의 마주 보는 호들이 $5$–$250\,\mu\text{m}$ 간격으로 좁게 조여들어
 `BRepMesh_IncrementalMesh` 가 `IMeshData_SelfIntersectingWire` 를 내는 경우가 있습니다.
 `_split_tangent_pinch_wire_faces` 는 핀치 지점의 동위치 정점을 통합한 뒤
-`BRepAlgoAPI_Section` + `BRepFeat_SplitShape` 로 접점 방향 또는 최단 비인접 허리를
-절단(**기하 오차 0.0 mm**, 최대 3회 반복)합니다.
+`BRepAlgoAPI_Section` + `BRepFeat_SplitShape` (홀별 순차 폴백 포함)로 접점 방향(기존 정점과
+$5\times 10^{-5}\text{ mm}$ 미만으로 스쳐 sub-Parasolid 엣지를 유발하지 않도록 $\pm 15^\circ, \pm 30^\circ$
+회전 회피) 또는 최단 비인접 허리를 절단(최대 3회 반복)합니다.
+
+**Step B — 점진적 정밀 슬리버 제거.** 정확한 핀치 분할 후에도 실패 면이 남을 때만
+`ShapeFix_FixSmallFace` 를 $(10^{-3},\, 5\times 10^{-3},\, 1.5\times 10^{-2})\text{ mm}$ 순으로
+보수적 적용(STEP 왕복 전 사전 거부 포함)하며, 미메싱 면이 줄어들고 최대 엣지 공차가
+$\max(1.25\,\tau_{\max},\, 10^{-3}\text{ mm})$ 이내로 유지될 때만 채택합니다.
 
 **Step C — 잔여 극미세 슬리버의 정밀 `Defeaturing`.** 허리 분할 후 고립된
 극미세 미메시 슬리버($A < 0.05\text{ mm}^2$)가 남아 있으면 `BRepAlgoAPI_Defeaturing`
@@ -772,9 +771,21 @@ $(10^{-3},\, 5\times 10^{-3},\, 1.5\times 10^{-2})\text{ mm}$ 순으로 보수�
 목표 현 길이 $\max(\sqrt{0.5\,R\,w},\, 0.2\text{ mm})$ ($n\in[4,24]$)로 분할한 뒤
 최대 2회 핀치 허리 분할을 연달아 수행해 모든 프로파일 미메시 면을 `0` 으로 만듭니다.
 
-### 5.5 최종 검증
+### 5.5 생성 후 크로스 커널 감사-치유 루프 및 최종 검증
 
-`validate_shape` 는 정밀 B-Rep 지표를 리포트합니다.
+`_sanitize_for_step_compat` 말미(및 Stage 8 공동 소거가 형상을 변경한 경우)에는
+`_verify_and_repair_cross_kernel_solid` 가 `_audit_cross_kernel_solid` 를 통해 OCCT 8.0 / 7.x,
+CAD Assistant 1.6, Parasolid 의 모든 불변량(`brep_valid`, `invalid_face_count`,
+`mismatched_ori_edges`, `nm_edge_count`, `nm_vert_count`, `internal_edge_count`,
+`lacking_wire_count`, `si_wire_count`, `mesh_fail_profiles`, `mesh_bad_faces`,
+`sub_parasolid_edge_count`, `micro_face_count`, `outer_touching_hole_faces`)을 일괄 감사하고,
+결함 발견 시 우선순위에 따라 외과적 힐러(`_split_outer_touching_holes`, `_reproject_insane_face_pcurves`,
+`_repair_wrapping_face_grid`, `_repair_bad_face_orientations`, `_split_lacking_periodic_faces`,
+`_heal_non_manifold_topology`, `_heal_self_intersecting_wires`, `_collapse_sub_precision_edges`,
+`_clean_micro_sliver_faces`, `_heal_mesh_blocking_faces`)를 순차 호출하여 `defect_key` 가
+엄격히 감소할 때만 커밋합니다(`already_normalized` 추적 및 실패 힐러 캐시 포함).
+
+최종적으로 `validate_shape`(`validate_shape_with_analyzer` 기반)가 정밀 B-Rep 지표를 리포트합니다.
 
 - `BRepCheck_Analyzer(..., parallel=True)` 멀티스레드 위상·기하 유효성
 - 솔리드/껍질 수(`TopExp_Explorer`)

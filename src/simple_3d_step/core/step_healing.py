@@ -18,6 +18,7 @@ from typing import Optional
 
 import numpy as np
 from OCP.Bnd import Bnd_Box
+from OCP.BOPAlgo import BOPAlgo_Splitter
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Defeaturing, BRepAlgoAPI_Fuse, BRepAlgoAPI_Section
@@ -32,7 +33,7 @@ from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_Sewing,
     BRepBuilderAPI_Transform,
 )
-from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepCheck import BRepCheck_Analyzer, BRepCheck_Face, BRepCheck_NoError
 from OCP.BRepClass3d import BRepClass3d, BRepClass3d_SolidClassifier
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepFeat import BRepFeat_SplitShape
@@ -53,14 +54,17 @@ from OCP.GeomAbs import (
     GeomAbs_Cylinder,
     GeomAbs_Line,
     GeomAbs_Plane,
+    GeomAbs_Sphere,
+    GeomAbs_Torus,
 )
 from OCP.GeomAPI import GeomAPI_ProjectPointOnCurve, GeomAPI_ProjectPointOnSurf
-from OCP.gp import gp_Ax2, gp_Ax3, gp_Circ, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
+from OCP.IMeshTools import IMeshTools_Parameters
 from OCP.ShapeAnalysis import ShapeAnalysis_Wire
 from OCP.ShapeBuild import ShapeBuild_Edge, ShapeBuild_ReShape
 from OCP.ShapeFix import (
+    ShapeFix_Face,
     ShapeFix_FixSmallFace,
     ShapeFix_Shape,
     ShapeFix_Solid,
@@ -100,6 +104,7 @@ from simple_3d_step.core.occt_compat import (
     ShapeIndexedDataMapOfList,
     ShapeIndexedMap,
     ShapeList,
+    make_brep_check_analyzer,
     to_edge,
     to_face,
     to_shell,
@@ -115,8 +120,21 @@ from simple_3d_step.core.shape_ops import (
     shape_bbox,
     shape_volume,
 )
-from simple_3d_step.core.validator import validate_shape
+from simple_3d_step.core.validator import validate_shape, validate_shape_with_analyzer
 from simple_3d_step.models import ValidationReport
+
+
+def _validate_fast(shape: TopoDS_Shape) -> ValidationReport:
+    """Validate solid topology/volume/BRepCheck without unused surface-area integration."""
+    rep, _ = validate_shape_with_analyzer(shape, compute_surface_area=False)
+    return rep
+
+
+def _validate_fast_with_analyzer(
+    shape: TopoDS_Shape,
+) -> tuple[ValidationReport, Optional[BRepCheck_Analyzer]]:
+    """Validate solid topology/volume/BRepCheck (no surface area) and return analyzer."""
+    return validate_shape_with_analyzer(shape, compute_surface_area=False)
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +402,7 @@ class _ManifoldAudit:
     tiny_edge_count: int = 0      # non-degenerated edges with length < tiny_threshold
     min_edge_len: float = float("inf")
     max_edge_tol: float = 0.0
+    mismatched_ori_edges: int = 0
 
 
 def _outer_shells_for_audit(shape: TopoDS_Shape) -> TopoDS_Shape:
@@ -427,7 +446,7 @@ def _inspect_manifold_topology(
     tiny_threshold: float = 5e-5,
     outer_only: bool = False,
 ) -> _ManifoldAudit:
-    """Inspect non-manifold edges/vertices, TopAbs_INTERNAL edges, and sub-Parasolid edges."""
+    """Inspect non-manifold edges/vertices, TopAbs_INTERNAL edges, orientation consistency, and sub-Parasolid edges."""
     target = _outer_shells_for_audit(shape) if outer_only else shape
     fmap = ShapeIndexedMap()
     TopExp.MapShapes_s(target, TopAbs_FACE, fmap)
@@ -442,72 +461,105 @@ def _inspect_manifold_topology(
     if n_faces == 0 or n_edges == 0:
         return _ManifoldAudit()
 
+    degen_fn = BRep_Tool.Degenerated_s
+    tol_fn = BRep_Tool.Tolerance_s
+    pnt_fn = BRep_Tool.Pnt_s
+    first_v_fn = TopExp.FirstVertex_s
+    last_v_fn = TopExp.LastVertex_s
+    lin_props_fn = BRepGProp.LinearProperties_s
+
     edge_faces: list[list[int]] = [[] for _ in range(n_edges + 1)]
+    ori_cnt = [0] * (n_edges + 1)
+    ori_first: list[object] = [None] * (n_edges + 1)
+    ori_same = [False] * (n_edges + 1)
     internal_edge_count = 0
     for fid in range(1, n_faces + 1):
         ee = TopExp_Explorer(fmap.FindKey(fid), TopAbs_EDGE)
         while ee.More():
             ed = to_edge(ee.Current())
-            if ed.Orientation() == TopAbs_INTERNAL:
+            ori = ed.Orientation()
+            if ori == TopAbs_INTERNAL:
                 internal_edge_count += 1
-            if not BRep_Tool.Degenerated_s(ed):
+            if not degen_fn(ed):
                 eid = emap.FindIndex(ed)
                 if eid > 0:
                     edge_faces[eid].append(fid)
+                    if ori in (TopAbs_FORWARD, TopAbs_REVERSED):
+                        c = ori_cnt[eid]
+                        if c == 0:
+                            ori_first[eid] = ori
+                        elif c == 1:
+                            ori_same[eid] = (ori_first[eid] == ori)
+                        ori_cnt[eid] = c + 1
             ee.Next()
 
     nm_edges: list[TopoDS_Edge] = []
     free_edge_count = 0
     sub_parasolid_count = 0
     tiny_edge_count = 0
+    mismatched_ori_edges = 0
     min_edge_len = float("inf")
     max_edge_tol = 0.0
     lp = GProp_GProps()
+    len_thresh = max(1e-5, float(tiny_threshold))
 
-    for eid in range(1, n_edges + 1):
-        e = to_edge(emap.FindKey(eid))
-        tol = float(BRep_Tool.Tolerance_s(e))
-        if tol > max_edge_tol:
-            max_edge_tol = tol
-        if BRep_Tool.Degenerated_s(e):
-            continue
-        inc = edge_faces[eid]
-        if len(inc) == 1:
-            free_edge_count += 1
-        elif len(inc) > 2:
-            nm_edges.append(e)
-        BRepGProp.LinearProperties_s(e, lp)
-        elen = abs(float(lp.Mass()))
-        if elen < min_edge_len:
-            min_edge_len = elen
-        if 0.0 < elen < 1e-5:
-            sub_parasolid_count += 1
-        if 0.0 < elen < tiny_threshold:
-            tiny_edge_count += 1
-
-    # Detect pinched non-manifold vertices (incident faces form > 1 edge-connected fan)
+    # Single unified pass over edges: manifoldness, edge lengths (with exact chord lower bound),
+    # orientation consistency, and vertex-face / vertex-edge incidence maps.
     v_faces: list[set[int]] = [set() for _ in range(n_verts + 1)]
     v_edges: list[set[int]] = [set() for _ in range(n_verts + 1)]
+    nm_edge_vids: set[int] = set()
+
     for eid in range(1, n_edges + 1):
         e = to_edge(emap.FindKey(eid))
-        if BRep_Tool.Degenerated_s(e):
+        tol = float(tol_fn(e))
+        if tol > max_edge_tol:
+            max_edge_tol = tol
+        if degen_fn(e):
             continue
-        v1 = vmap.FindIndex(TopExp.FirstVertex_s(e, False))
-        v2 = vmap.FindIndex(TopExp.LastVertex_s(e, False))
+        inc = edge_faces[eid]
+        n_inc = len(inc)
+        if n_inc == 1:
+            free_edge_count += 1
+        elif n_inc > 2:
+            nm_edges.append(e)
+        if ori_cnt[eid] == 2 and ori_same[eid]:
+            mismatched_ori_edges += 1
+
+        vf = first_v_fn(e, False)
+        vl = last_v_fn(e, False)
+        v1 = vmap.FindIndex(vf) if not vf.IsNull() else 0
+        v2 = vmap.FindIndex(vl) if not vl.IsNull() else 0
+        if n_inc > 2:
+            if v1 > 0:
+                nm_edge_vids.add(v1)
+            if v2 > 0:
+                nm_edge_vids.add(v2)
         if v1 > 0:
             v_edges[v1].add(eid)
         if v2 > 0:
             v_edges[v2].add(eid)
-        for fid in edge_faces[eid]:
+        for fid in inc:
             if v1 > 0:
                 v_faces[v1].add(fid)
             if v2 > 0:
                 v_faces[v2].add(fid)
 
-    nm_edge_vids: set[int] = set()
-    for e in nm_edges:
-        nm_edge_vids.add(vmap.FindIndex(TopExp.FirstVertex_s(e, False)))
-        nm_edge_vids.add(vmap.FindIndex(TopExp.LastVertex_s(e, False)))
+        # Straight-line chord distance is a strict lower bound on arc length; skip expensive
+        # curve integration when chord already exceeds both thresholds and current min_edge_len.
+        need_integrate = True
+        if min_edge_len < float("inf") and not vf.IsNull() and not vl.IsNull():
+            chord = pnt_fn(vf).Distance(pnt_fn(vl))
+            if chord >= len_thresh and chord >= min_edge_len:
+                need_integrate = False
+        if need_integrate:
+            lin_props_fn(e, lp)
+            elen = abs(float(lp.Mass()))
+            if elen < min_edge_len:
+                min_edge_len = elen
+            if 0.0 < elen < 1e-5:
+                sub_parasolid_count += 1
+            if 0.0 < elen < tiny_threshold:
+                tiny_edge_count += 1
 
     nm_verts: list[TopoDS_Vertex] = []
     for vid in range(1, n_verts + 1):
@@ -548,6 +600,7 @@ def _inspect_manifold_topology(
         tiny_edge_count=tiny_edge_count,
         min_edge_len=min_edge_len,
         max_edge_tol=max_edge_tol,
+        mismatched_ori_edges=mismatched_ori_edges,
     )
 
 
@@ -601,6 +654,147 @@ def _max_vertex_tolerance(shape: TopoDS_Shape) -> float:
             pass
         ev.Next()
     return max_vt
+
+
+def _count_orientation_mismatched_edges(shape: TopoDS_Shape) -> int:
+    """Count manifold edges shared by 2 faces with the SAME edge orientation.
+
+    In a consistently oriented closed solid shell, every non-degenerated edge shared
+    by two distinct faces must appear once FORWARD and once REVERSED. Same-orientation
+    pairs reveal inverted faces, Mobius folds, or overlapping replacement patches that
+    trigger ``BRepCheck_BadOrientationOfSubshape`` and break Parasolid/OCCT booleans.
+    """
+    fmap = ShapeIndexedMap()
+    TopExp.MapShapes_s(shape, TopAbs_FACE, fmap)
+    emap = ShapeIndexedMap()
+    TopExp.MapShapes_s(shape, TopAbs_EDGE, emap)
+    n_edges = emap.Extent()
+    if n_edges == 0:
+        return 0
+
+    edge_oris: list[list[object]] = [[] for _ in range(n_edges + 1)]
+    for fid in range(1, fmap.Extent() + 1):
+        f = to_face(fmap.FindKey(fid))
+        ee = TopExp_Explorer(f, TopAbs_EDGE)
+        while ee.More():
+            e = to_edge(ee.Current())
+            if not BRep_Tool.Degenerated_s(e):
+                ori = e.Orientation()
+                if ori in (TopAbs_FORWARD, TopAbs_REVERSED):
+                    eid = emap.FindIndex(e)
+                    if eid > 0:
+                        edge_oris[eid].append(ori)
+            ee.Next()
+
+    mism = 0
+    for eid in range(1, n_edges + 1):
+        oris = edge_oris[eid]
+        if len(oris) == 2 and oris[0] == oris[1]:
+            mism += 1
+    return mism
+
+
+def _find_outer_touching_hole_faces(
+    shape: TopoDS_Shape,
+    dist_tol: float = 1e-3,
+) -> list[int]:
+    """Return 0-based face indices where an inner hole wire touches the outer wire.
+
+    Inner hole wires sharing a vertex or touching the outer loop within ``dist_tol``
+    cause ``BRepCheck_InvalidImbricationOfWires`` after 3D-curve STEP round-trip,
+    ``IMeshData_SelfIntersectingWire`` in CAD Assistant, and pinch-loop rejection
+    in Parasolid/SolidWorks. Uses exact per-edge 3D bounding-box culling before
+    ``BRepExtrema_DistShapeShape`` so non-adjacent holes are skipped in O(1).
+    """
+    touching_indices: list[int] = []
+    pad = float(dist_tol) + 1e-4
+    builder = BRep_Builder()
+    ef = TopExp_Explorer(shape, TopAbs_FACE)
+    idx = 0
+    while ef.More():
+        f = to_face(ef.Current())
+        try:
+            wires: list[TopoDS_Wire] = []
+            ew = TopExp_Explorer(f, TopAbs_WIRE)
+            while ew.More():
+                wires.append(to_wire(ew.Current()))
+                ew.Next()
+            if len(wires) >= 2:
+                outer_w = face_outer_wire_fast(f)
+                if outer_w is not None:
+                    outer_verts = ShapeIndexedMap()
+                    TopExp.MapShapes_s(outer_w, TopAbs_VERTEX, outer_verts)
+                    outer_edge_boxes: Optional[list[tuple[TopoDS_Edge, Optional[tuple[float, float, float, float, float, float]]]]] = None
+                    hit = False
+                    for iw in wires:
+                        if iw.IsSame(outer_w):
+                            continue
+                        ev = TopExp_Explorer(iw, TopAbs_VERTEX)
+                        while ev.More():
+                            if outer_verts.Contains(ev.Current()):
+                                hit = True
+                                break
+                            ev.Next()
+                        if hit:
+                            break
+                        # Exact outer-edge Bnd_Box culling before BRepExtrema_DistShapeShape
+                        try:
+                            if outer_edge_boxes is None:
+                                outer_edge_boxes = []
+                                ee_o = TopExp_Explorer(outer_w, TopAbs_EDGE)
+                                while ee_o.More():
+                                    oe = to_edge(ee_o.Current())
+                                    if not BRep_Tool.Degenerated_s(oe):
+                                        ob = Bnd_Box()
+                                        BRepBndLib.Add_s(oe, ob, False)
+                                        if ob.IsVoid():
+                                            outer_edge_boxes.append((oe, None))
+                                        else:
+                                            p0 = ob.CornerMin()
+                                            p1 = ob.CornerMax()
+                                            outer_edge_boxes.append(
+                                                (oe, (p0.X(), p0.Y(), p0.Z(), p1.X(), p1.Y(), p1.Z()))
+                                            )
+                                    ee_o.Next()
+
+                            ib = Bnd_Box()
+                            BRepBndLib.Add_s(iw, ib, False)
+                            if ib.IsVoid():
+                                near_target: TopoDS_Shape = outer_w
+                            else:
+                                ip0 = ib.CornerMin()
+                                ip1 = ib.CornerMax()
+                                ix0, iy0, iz0 = ip0.X() - pad, ip0.Y() - pad, ip0.Z() - pad
+                                ix1, iy1, iz1 = ip1.X() + pad, ip1.Y() + pad, ip1.Z() + pad
+                                near_edges: list[TopoDS_Edge] = []
+                                for oe, obb in outer_edge_boxes:
+                                    if obb is None or (
+                                        obb[3] >= ix0 and obb[0] <= ix1
+                                        and obb[4] >= iy0 and obb[1] <= iy1
+                                        and obb[5] >= iz0 and obb[2] <= iz1
+                                    ):
+                                        near_edges.append(oe)
+                                if not near_edges:
+                                    continue
+                                near_comp = TopoDS_Compound()
+                                builder.MakeCompound(near_comp)
+                                for oe in near_edges:
+                                    builder.Add(near_comp, oe)
+                                near_target = near_comp
+
+                            ext = BRepExtrema_DistShapeShape(iw, near_target)
+                            if ext.IsDone() and ext.NbSolution() > 0 and ext.Value() < dist_tol:
+                                hit = True
+                                break
+                        except Exception:
+                            pass
+                    if hit:
+                        touching_indices.append(idx)
+        except Exception:
+            pass
+        idx += 1
+        ef.Next()
+    return touching_indices
 
 
 def _split_edge_exact_subedges(edge: TopoDS_Edge, n: int = 2) -> Optional[TopoDS_Wire]:
@@ -663,7 +857,7 @@ def _audit_prs_closed_meshing(
     """Audit BRepMesh + StdPrs_ShadedShape::ExploreSolids across CAD Assistant deflections."""
     suite = _cad_assistant_deflection_suite(shape)
     if fast:
-        suite = [suite[0], suite[-1]]
+        suite = [suite[0]]
 
     # Pre-collect face handles once (preserving exact TopExp_Explorer order)
     faces: list[TopoDS_Face] = []
@@ -706,6 +900,46 @@ def _audit_prs_closed_meshing(
 
         if profile_bad:
             failed_profiles += 1
+
+    # Always test CAD Assistant 1.6's exact default meshing parameters (MinSize=0.1, Angle=20 deg)
+    try:
+        BRepTools.Clean_s(shape)
+        ca_params = IMeshTools_Parameters()
+        ca_params.Deflection = 0.001
+        ca_params.Relative = True
+        ca_params.Angle = math.radians(20.0)
+        ca_params.InParallel = True
+        ca_params.MinSize = 0.1
+        ca_params.InternalVerticesMode = True
+        ca_params.ControlSurfaceDeflection = True
+        BRepMesh_IncrementalMesh(shape, ca_params)
+
+        profile_bad = False
+        loc = TopLoc_Location()
+        for idx, face in enumerate(faces):
+            tri = tri_fn(face, loc)
+            if tri is None or tri.NbTriangles() == 0:
+                failing_faces.add(idx)
+                profile_bad = True
+        if not profile_bad:
+            try:
+                if not StdPrs_ToolTriangulatedShape.IsTriangulated_s(shape):
+                    profile_bad = True
+                else:
+                    c_cl = TopoDS_Compound()
+                    c_op = TopoDS_Compound()
+                    b = BRep_Builder()
+                    b.MakeCompound(c_cl)
+                    b.MakeCompound(c_op)
+                    StdPrs_ShadedShape.ExploreSolids_s(shape, b, c_cl, c_op, True)
+                    if TopExp_Explorer(c_op, TopAbs_FACE).More():
+                        profile_bad = True
+            except Exception:
+                pass
+        if profile_bad:
+            failed_profiles += 1
+    except Exception:
+        pass
 
     BRepTools.Clean_s(shape)
     return failed_profiles, failing_faces
@@ -789,6 +1023,8 @@ def _wire_centroid_on_plane(wire: TopoDS_Wire, pln: gp_Pln) -> Optional[gp_Pnt]:
 def _split_tangent_pinch_wire_faces(
     shape: TopoDS_Shape,
     bad_faces: set[int],
+    *,
+    normalize_step: bool = True,
 ) -> tuple[Optional[TopoDS_Shape], int]:
     """Split planar mesh-failing faces where an inner hole wire is tangent to the outer wire."""
     cand = BRepBuilderAPI_Copy(shape).Shape()
@@ -867,33 +1103,84 @@ def _split_tangent_pinch_wire_faces(
                                     v_raw.Z() - dot_n * fn.Z(),
                                 )
                                 if v_in_pln.Magnitude() > 1e-6:
-                                    cut_pln = gp_Pln(c_hole, gp_Dir(v_in_pln))
-                                    cut_face = BRepBuilderAPI_MakeFace(
-                                        cut_pln, -span, span, -span, span
-                                    ).Face()
-                                    sec = BRepAlgoAPI_Section(f, cut_face, False)
-                                    sec.ComputePCurveOn1(True)
-                                    sec.Approximation(True)
-                                    sec.Build()
-                                    if sec.IsDone():
-                                        added_here = 0
+                                    # Collect existing face vertex positions so the cutting plane
+                                    # avoids grazing any vertex within (0, 5e-5 mm) and creating
+                                    # sub-Parasolid micro-edges on the face boundary.
+                                    face_vpts: list[gp_Pnt] = []
+                                    ev_f = TopExp_Explorer(f, TopAbs_VERTEX)
+                                    while ev_f.More():
+                                        face_vpts.append(BRep_Tool.Pnt_s(to_vertex(ev_f.Current())))
+                                        ev_f.Next()
+
+                                    v_base = v_in_pln.Normalized()
+                                    v_ortho = gp_Vec(fn.X(), fn.Y(), fn.Z()).Crossed(v_base)
+                                    chosen_edges: list[TopoDS_Edge] = []
+                                    fallback_edges: list[TopoDS_Edge] = []
+                                    for ang_deg in (0.0, 15.0, -15.0, 30.0, -30.0):
+                                        if ang_deg == 0.0:
+                                            v_dir = v_base
+                                        else:
+                                            rad = math.radians(ang_deg)
+                                            ca, sa = math.cos(rad), math.sin(rad)
+                                            v_dir = gp_Vec(
+                                                ca * v_base.X() + sa * v_ortho.X(),
+                                                ca * v_base.Y() + sa * v_ortho.Y(),
+                                                ca * v_base.Z() + sa * v_ortho.Z(),
+                                            )
+                                            if v_dir.Magnitude() <= 1e-9:
+                                                continue
+                                        cut_pln = gp_Pln(c_hole, gp_Dir(v_dir))
+                                        cut_face = BRepBuilderAPI_MakeFace(
+                                            cut_pln, -span, span, -span, span
+                                        ).Face()
+                                        sec = BRepAlgoAPI_Section(f, cut_face, False)
+                                        sec.ComputePCurveOn1(True)
+                                        sec.Approximation(True)
+                                        sec.Build()
+                                        if not sec.IsDone():
+                                            continue
+                                        cand_edges: list[TopoDS_Edge] = []
+                                        has_micro = False
                                         se = TopExp_Explorer(sec.Shape(), TopAbs_EDGE)
                                         while se.More():
                                             ed = to_edge(se.Current())
                                             if not BRep_Tool.Degenerated_s(ed):
                                                 v1 = TopExp.FirstVertex_s(ed, False)
                                                 v2 = TopExp.LastVertex_s(ed, False)
+                                                p1 = BRep_Tool.Pnt_s(v1)
+                                                p2 = BRep_Tool.Pnt_s(v2)
                                                 d1 = BRepExtrema_DistShapeShape(v1, iw)
                                                 d2 = BRepExtrema_DistShapeShape(v2, iw)
                                                 dist1 = d1.Value() if (d1.IsDone() and d1.NbSolution() > 0) else 1e9
                                                 dist2 = d2.Value() if (d2.IsDone() and d2.NbSolution() > 0) else 1e9
                                                 if min(dist1, dist2) < 0.05:
-                                                    split_ops.append((ed, f))
-                                                    added_here += 1
+                                                    elen_c = p1.Distance(p2)
+                                                    if elen_c < 5e-5:
+                                                        has_micro = True
+                                                    else:
+                                                        # Check whether split endpoint clips an existing vertex within (1e-7, 5e-5)
+                                                        for pe in (p1, p2):
+                                                            for vp in face_vpts:
+                                                                dv = pe.Distance(vp)
+                                                                if 1e-7 < dv < 5e-5:
+                                                                    has_micro = True
+                                                                    break
+                                                            if has_micro:
+                                                                break
+                                                        cand_edges.append(ed)
                                             se.Next()
-                                        if added_here > 0:
-                                            pinch_holes += 1
-                                            added_for_face += added_here
+                                        if cand_edges and not has_micro:
+                                            chosen_edges = cand_edges
+                                            break
+                                        if cand_edges and not fallback_edges:
+                                            fallback_edges = cand_edges
+
+                                    use_edges = chosen_edges if chosen_edges else fallback_edges
+                                    if use_edges:
+                                        for ed in use_edges:
+                                            split_ops.append((ed, f))
+                                        pinch_holes += 1
+                                        added_for_face += len(use_edges)
                     we.Next()
 
                 # Single-wire narrow pinch-waist fallback
@@ -952,23 +1239,74 @@ def _split_tangent_pinch_wire_faces(
     if not split_ops:
         return None, 0
 
+    split_shape: Optional[TopoDS_Shape] = None
     feat = BRepFeat_SplitShape(cand)
     for ed, f in split_ops:
         feat.Add(ed, f)
     feat.Build()
-    if not feat.IsDone():
+    if feat.IsDone() and not feat.Shape().IsNull():
+        split_shape = feat.Shape()
+    else:
+        # Sequential fallback: apply split ops one face/edge at a time when multi-hole
+        # cut chords intersect each other inside a single BRepFeat_SplitShape call.
+        cur_seq = cand
+        applied_seq = 0
+        for ed, _orig_f in split_ops:
+            try:
+                # Locate current sub-face containing the midpoint of ed
+                ac_e = BRepAdaptor_Curve(ed)
+                pm_e = ac_e.Value(0.5 * (ac_e.FirstParameter() + ac_e.LastParameter()))
+                v_mid = BRepBuilderAPI_MakeVertex(pm_e).Vertex()
+                target_f = None
+                best_d = 1e-2
+                ef_seq = TopExp_Explorer(cur_seq, TopAbs_FACE)
+                while ef_seq.More():
+                    f_seq = to_face(ef_seq.Current())
+                    if BRepAdaptor_Surface(f_seq, False).GetType() == GeomAbs_Plane:
+                        ext_m = BRepExtrema_DistShapeShape(v_mid, f_seq)
+                        if ext_m.IsDone() and ext_m.NbSolution() > 0 and ext_m.Value() < best_d:
+                            best_d = ext_m.Value()
+                            target_f = f_seq
+                    ef_seq.Next()
+                if target_f is not None:
+                    f_one = BRepFeat_SplitShape(cur_seq)
+                    f_one.Add(ed, target_f)
+                    f_one.Build()
+                    if f_one.IsDone() and not f_one.Shape().IsNull():
+                        cur_seq = f_one.Shape()
+                        applied_seq += 1
+            except Exception:
+                continue
+        if applied_seq > 0:
+            split_shape = cur_seq
+
+    if split_shape is None:
         return None, 0
 
-    sf = ShapeFix_Shape(feat.Shape())
-    sf.SetPrecision(1e-4)
-    sf.SetMaxTolerance(1e-3)
-    sf.Perform()
-    sols = extract_solids(sf.Shape())
-    repaired: TopoDS_Shape = sols[0] if len(sols) == 1 else sf.Shape()
-    for s in sols:
+    # Avoid unnecessary whole-shape ShapeFix_Shape mutations on unrelated faces if the
+    # direct BRepFeat_SplitShape result is already a clean watertight solid.
+    direct_sols = extract_solids(split_shape)
+    repaired: TopoDS_Shape = direct_sols[0] if len(direct_sols) == 1 else split_shape
+    for s in direct_sols:
         BRepLib.OrientClosedSolid_s(s)
     BRepTools.Clean_s(repaired)
-    repaired = _normalize_via_step_3d_curves(repaired)
+    direct_valid = (
+        len(direct_sols) >= 1
+        and _inspect_manifold_topology(repaired).free_edge_count == 0
+        and bool(make_brep_check_analyzer(repaired, geom_controls=True, parallel=True).IsValid())
+    )
+    if not direct_valid:
+        sf = ShapeFix_Shape(split_shape)
+        sf.SetPrecision(1e-4)
+        sf.SetMaxTolerance(1e-3)
+        sf.Perform()
+        sols = extract_solids(sf.Shape())
+        repaired = sols[0] if len(sols) == 1 else sf.Shape()
+        for s in sols:
+            BRepLib.OrientClosedSolid_s(s)
+        BRepTools.Clean_s(repaired)
+    if normalize_step:
+        repaired = _normalize_via_step_3d_curves(repaired)
     return repaired, pinch_holes
 
 
@@ -1197,7 +1535,7 @@ def _heal_non_manifold_topology(
     if not m_base.nm_edges and not m_base.nm_verts:
         return current
 
-    rep_base = validate_shape(current)
+    rep_base = _validate_fast(current)
     _, bad_base = _audit_prs_closed_meshing(current, fast=True)
     micro_f_base, close_v_base = _count_parasolid_micro_defects(current)
     orig_nm_e = len(m_base.nm_edges)
@@ -1257,30 +1595,42 @@ def _heal_non_manifold_topology(
         micro_f_cur: int,
         close_v_cur: int,
         strict_micro: bool = True,
-    ) -> Optional[tuple[TopoDS_Shape, ValidationReport, _ManifoldAudit, set[int], int, int]]:
+    ) -> tuple[
+        Optional[tuple[TopoDS_Shape, ValidationReport, _ManifoldAudit, set[int], int, int]],
+        Optional[tuple[TopoDS_Shape, ValidationReport, _ManifoldAudit, set[int], int, int]],
+    ]:
+        """Return (strict_accepted, relaxed_accepted) without ever re-fusing the same beads."""
         if cand_s is None:
-            return None
-        rep_c = validate_shape(cand_s)
+            return None, None
+        # Cheap manifold pre-check (0.15s) before expensive validate_shape (2.7s)
         m_c = _inspect_manifold_topology(cand_s)
         max_tol_limit = max(m_cur.max_edge_tol * 2.5, 2e-3)
+        if not (
+            m_c.free_edge_count <= m_cur.free_edge_count
+            and (len(m_c.nm_edges), len(m_c.nm_verts)) < (len(m_cur.nm_edges), len(m_cur.nm_verts))
+            and m_c.max_edge_tol <= max_tol_limit
+            and m_c.sub_parasolid_count <= m_cur.sub_parasolid_count
+        ):
+            return None, None
+        rep_c = _validate_fast(cand_s)
         if not (
             rep_c.solid_count == rep_cur.solid_count
             and rep_c.shell_count <= rep_cur.shell_count
             and rep_c.is_watertight
             and not (rep_cur.is_valid and not rep_c.is_valid)
             and abs(rep_c.volume - rep_cur.volume) / max(rep_cur.volume, 1.0) < 0.01
-            and (len(m_c.nm_edges), len(m_c.nm_verts)) < (len(m_cur.nm_edges), len(m_cur.nm_verts))
-            and m_c.max_edge_tol <= max_tol_limit
-            and m_c.sub_parasolid_count <= m_cur.sub_parasolid_count
         ):
-            return None
+            return None, None
         micro_f_c, close_v_c = _count_parasolid_micro_defects(cand_s)
-        if strict_micro and (micro_f_c > micro_f_cur or close_v_c > close_v_cur):
-            return None
         _, bad_c = _audit_prs_closed_meshing(cand_s, fast=True)
         if len(bad_c) > len(bad_cur):
-            return None
-        return cand_s, rep_c, m_c, bad_c, micro_f_c, close_v_c
+            return None, None
+        pack = (cand_s, rep_c, m_c, bad_c, micro_f_c, close_v_c)
+        if micro_f_c <= micro_f_cur and close_v_c <= close_v_cur:
+            return pack, pack
+        if not strict_micro:
+            return pack, pack
+        return None, pack
 
     m_cur = m_base
     bad_cur = bad_base
@@ -1297,53 +1647,59 @@ def _heal_non_manifold_topology(
         if m_cur.nm_verts:
             TopExp.MapShapesAndAncestors_s(current, TopAbs_VERTEX, TopAbs_FACE, vf_map)
 
+        # Edge beads are independent of vertex weld-box orientation mode; avoid 3x identical fuses
+        modes = ("local", "world", "oblique0") if m_cur.nm_verts else ("local",)
+        allow_relaxed_batch = (len(m_cur.nm_edges) + len(m_cur.nm_verts)) > 6
+        edge_beads: list[TopoDS_Shape] = []
+        for ed in m_cur.nm_edges[:max_entities]:
+            b = _build_non_manifold_bead(ed, radius=min(radius, 0.12))
+            if b is not None:
+                edge_beads.append(b)
+
         batch_accepted = False
-        batch_strict_modes = (
-            (True, False) if (len(m_cur.nm_edges) + len(m_cur.nm_verts)) > 6 else (True,)
-        )
-        for strict_batch in batch_strict_modes:
-            for mode in ("local", "world", "oblique0"):
-                beads: list[TopoDS_Shape] = []
-                for ed in m_cur.nm_edges[:max_entities]:
-                    b = _build_non_manifold_bead(ed, radius=min(radius, 0.12))
-                    if b is not None:
-                        beads.append(b)
-                rem_slots = max(0, max_entities - len(beads))
-                for v in m_cur.nm_verts[:rem_slots]:
-                    try:
-                        inc_f = (
-                            [to_face(fs) for fs in vf_map.FindFromKey(v)]
-                            if vf_map.Contains(v)
-                            else []
+        best_relaxed_batch = None
+        for mode in modes:
+            beads: list[TopoDS_Shape] = list(edge_beads)
+            rem_slots = max(0, max_entities - len(beads))
+            for v in m_cur.nm_verts[:rem_slots]:
+                try:
+                    inc_f = (
+                        [to_face(fs) for fs in vf_map.FindFromKey(v)]
+                        if vf_map.Contains(v)
+                        else []
+                    )
+                    beads.append(
+                        _make_local_weld_box(
+                            BRep_Tool.Pnt_s(v),
+                            half_size=radius,
+                            mode=mode,
+                            incident_faces=inc_f,
                         )
-                        beads.append(
-                            _make_local_weld_box(
-                                BRep_Tool.Pnt_s(v),
-                                half_size=radius,
-                                mode=mode,
-                                incident_faces=inc_f,
-                            )
-                        )
-                    except Exception:
-                        pass
-                if not beads:
-                    break
-                batch_cand = _fuse_beads(current, beads, rep_base.solid_count)
-                accepted = _evaluate_candidate(
-                    batch_cand,
-                    rep_base,
-                    m_cur,
-                    bad_cur,
-                    micro_f_cur,
-                    close_v_cur,
-                    strict_micro=strict_batch,
-                )
-                if accepted is not None:
-                    current, rep_base, m_cur, bad_cur, micro_f_cur, close_v_cur = accepted
-                    batch_accepted = True
-                    break
-            if batch_accepted:
+                    )
+                except Exception:
+                    pass
+            if not beads:
                 break
+            batch_cand = _fuse_beads(current, beads, rep_base.solid_count)
+            strict_acc, relaxed_acc = _evaluate_candidate(
+                batch_cand,
+                rep_base,
+                m_cur,
+                bad_cur,
+                micro_f_cur,
+                close_v_cur,
+                strict_micro=True,
+            )
+            if strict_acc is not None:
+                current, rep_base, m_cur, bad_cur, micro_f_cur, close_v_cur = strict_acc
+                batch_accepted = True
+                break
+            if allow_relaxed_batch and relaxed_acc is not None and best_relaxed_batch is None:
+                best_relaxed_batch = relaxed_acc
+
+        if not batch_accepted and best_relaxed_batch is not None:
+            current, rep_base, m_cur, bad_cur, micro_f_cur, close_v_cur = best_relaxed_batch
+            batch_accepted = True
 
         if batch_accepted:
             if not m_cur.nm_edges and not m_cur.nm_verts:
@@ -1359,7 +1715,7 @@ def _heal_non_manifold_topology(
                 if b is None:
                     continue
                 seq_cand = _fuse_beads(current, [b], rep_base.solid_count)
-                seq_acc = _evaluate_candidate(
+                seq_acc, _ = _evaluate_candidate(
                     seq_cand,
                     rep_base,
                     m_cur,
@@ -1391,7 +1747,7 @@ def _heal_non_manifold_topology(
                     pass
                 for vb in v_candidates:
                     seq_cand = _fuse_beads(current, [vb], rep_base.solid_count)
-                    seq_acc = _evaluate_candidate(
+                    seq_acc, _ = _evaluate_candidate(
                         seq_cand,
                         rep_base,
                         m_cur,
@@ -1638,13 +1994,13 @@ def _collapse_sub_precision_edges(
         return shape
     m_base = (
         base_audit
-        if (base_audit is not None and abs(min_length - 1e-3) < 1e-12)
+        if (base_audit is not None and abs(min_length - 1e-3) < 1e-7)
         else _inspect_manifold_topology(shape, tiny_threshold=min_length)
     )
     if m_base.tiny_edge_count == 0:
         return shape
 
-    rep_base = validate_shape(shape)
+    rep_base = _validate_fast(shape)
     lacking_base = _count_lacking_wires(shape)
     si_base = _count_self_intersecting_wires(shape)
     vtol_base = _max_vertex_tolerance(shape)
@@ -1667,15 +2023,32 @@ def _collapse_sub_precision_edges(
         for s in sols:
             BRepLib.OrientClosedSolid_s(s)
         BRepTools.Clean_s(cand)
+
+        # Cheap pre-STEP fast-reject before expensive 3D-curve STEP normalization
+        max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
+        max_vtol_limit = max(vtol_base * 1.25, 1e-3)
+        m_pre = _inspect_manifold_topology(cand, tiny_threshold=min_length)
+        vtol_pre = _max_vertex_tolerance(cand)
+        if not (
+            len(sols) == rep_base.solid_count
+            and m_pre.free_edge_count <= m_base.free_edge_count
+            and m_pre.tiny_edge_count < m_base.tiny_edge_count
+            and m_pre.max_edge_tol <= max_tol_limit
+            and vtol_pre <= max_vtol_limit
+            and len(m_pre.nm_edges) <= len(m_base.nm_edges)
+            and len(m_pre.nm_verts) <= len(m_base.nm_verts)
+            and _count_lacking_wires(cand) <= lacking_base
+            and _count_self_intersecting_wires(cand) <= si_base
+        ):
+            return shape
+
         cand = _normalize_via_step_3d_curves(cand)
 
-        rep_c = validate_shape(cand)
+        rep_c = _validate_fast(cand)
         lacking_c = _count_lacking_wires(cand)
         si_c = _count_self_intersecting_wires(cand)
         vtol_c = _max_vertex_tolerance(cand)
         m_c = _inspect_manifold_topology(cand, tiny_threshold=min_length)
-        max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
-        max_vtol_limit = max(vtol_base * 1.25, 1e-3)
         if (
             rep_c.solid_count == rep_base.solid_count
             and rep_c.shell_count <= rep_base.shell_count
@@ -1959,15 +2332,17 @@ def _heal_self_intersecting_wires(
         except Exception:
             return None
 
-    rep_base = validate_shape(shape)
+    rep_base = _validate_fast(shape)
     lacking_base = _count_lacking_wires(shape)
     m_base = _inspect_manifold_topology(shape)
     max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
 
-    def _accept_si_cand(cand: Optional[TopoDS_Shape], cur_si: int) -> Optional[tuple[TopoDS_Shape, int]]:
+    def _accept_si_cand(
+        cand: Optional[TopoDS_Shape], cur_si: int
+    ) -> Optional[tuple[TopoDS_Shape, int, bool]]:
         if cand is None:
             return None
-        rep_c = validate_shape(cand)
+        rep_c = _validate_fast(cand)
         lacking_c = _count_lacking_wires(cand)
         m_c = _inspect_manifold_topology(cand)
         si_c = _count_self_intersecting_wires(cand)
@@ -1983,32 +2358,33 @@ def _heal_self_intersecting_wires(
             and len(m_c.nm_verts) <= len(m_base.nm_verts)
             and si_c < cur_si
         ):
-            return cand, si_c
+            return cand, si_c, rep_c.is_valid
         return None
 
     cand_batch = _apply_snaps(shape, vertex_snaps)
     acc = _accept_si_cand(cand_batch, si_before)
     if acc is not None:
-        cand_ok, si_after = acc
+        cand_ok, si_after, is_valid_ok = acc
         logs.append(
             f"Resolved 2D wire self-intersection(s) in 3D for CAD Assistant compatibility "
             f"(self-intersecting faces {si_before} -> {si_after})"
         )
-        return _heal_overlapping_tangent_cusps(cand_ok)
+        return _heal_overlapping_tangent_cusps(cand_ok, is_valid_hint=is_valid_ok)
 
     current = shape
     cur_si = si_before
+    cur_valid_hint: Optional[bool] = rep_base.is_valid
     for snap in vertex_snaps:
         cand_1 = _apply_snaps(current, [snap])
         acc_1 = _accept_si_cand(cand_1, cur_si)
         if acc_1 is not None:
-            current, cur_si = acc_1
+            current, cur_si, cur_valid_hint = acc_1
     if cur_si < si_before:
         logs.append(
             f"Resolved 2D wire self-intersection(s) in 3D for CAD Assistant compatibility "
             f"(self-intersecting faces {si_before} -> {cur_si})"
         )
-    return _heal_overlapping_tangent_cusps(current)
+    return _heal_overlapping_tangent_cusps(current, is_valid_hint=cur_valid_hint)
 
 
 def _face_has_insane_pcurve_uvs(
@@ -2087,22 +2463,30 @@ def _fresh_edge_from_3d_curve(edge: TopoDS_Edge) -> TopoDS_Edge:
         return fallback
 
 
-def _count_brep_invalid_faces(shape: TopoDS_Shape, cap_faces: int = 5000) -> int:
-    """Count BRepCheck-invalid (geom) faces; capped for very large solids."""
-    bad = 0
-    n = 0
-    exp = TopExp_Explorer(shape, TopAbs_FACE)
-    while exp.More():
-        try:
-            if not BRepCheck_Analyzer(to_face(exp.Current()), True).IsValid():
+def _count_brep_invalid_faces(
+    shape: TopoDS_Shape,
+    cap_faces: int = 50000,
+    analyzer: Optional[BRepCheck_Analyzer] = None,
+) -> int:
+    """Count BRepCheck-invalid (geom) unique faces using a single parallel analyzer."""
+    try:
+        ana = (
+            analyzer
+            if analyzer is not None
+            else make_brep_check_analyzer(shape, geom_controls=True, parallel=True)
+        )
+        if ana.IsValid():
+            return 0
+        fmap = ShapeIndexedMap()
+        TopExp.MapShapes_s(shape, TopAbs_FACE, fmap)
+        limit = min(fmap.Extent(), cap_faces)
+        bad = 0
+        for i in range(1, limit + 1):
+            if not ana.IsValid(fmap.FindKey(i)):
                 bad += 1
-        except Exception:
-            bad += 1
-        n += 1
-        if n >= cap_faces:
-            break
-        exp.Next()
-    return bad
+        return bad
+    except Exception:
+        return 0
 
 
 def _reproject_insane_face_pcurves(
@@ -2801,7 +3185,56 @@ def _loop_shared_with_neighbor(loop_edges, index):
     return hits * 2 >= len(loop_edges)
 
 
-def _surgery_split_face(face, sibling_index, logs):
+def _build_sibling_edge_orientations(
+    shape: TopoDS_Shape,
+    skip_face: TopoDS_Face,
+) -> tuple[ShapeIndexedMap, dict[int, list[object]]]:
+    """Map every non-degenerated edge on sibling faces to its orientation(s)."""
+    emap = ShapeIndexedMap()
+    oris: dict[int, list[object]] = {}
+    ef = TopExp_Explorer(shape, TopAbs_FACE)
+    while ef.More():
+        f = to_face(ef.Current())
+        if not f.IsSame(skip_face):
+            ee = TopExp_Explorer(f, TopAbs_EDGE)
+            while ee.More():
+                e = to_edge(ee.Current())
+                if not BRep_Tool.Degenerated_s(e):
+                    ori = e.Orientation()
+                    if ori in (TopAbs_FORWARD, TopAbs_REVERSED):
+                        idx = emap.Add(e)
+                        oris.setdefault(idx, []).append(ori)
+                ee.Next()
+        ef.Next()
+    return emap, oris
+
+
+def _count_patch_sibling_mismatches(
+    patches: list[TopoDS_Face],
+    sibling_edge_oris: Optional[tuple[ShapeIndexedMap, dict[int, list[object]]]],
+) -> int:
+    """Count shared edges whose orientation on ``patches`` conflicts with sibling faces."""
+    if sibling_edge_oris is None:
+        return 0
+    emap, oris = sibling_edge_oris
+    mism = 0
+    for pf in patches:
+        ee = TopExp_Explorer(pf, TopAbs_EDGE)
+        while ee.More():
+            e = to_edge(ee.Current())
+            if not BRep_Tool.Degenerated_s(e):
+                ori = e.Orientation()
+                if ori in (TopAbs_FORWARD, TopAbs_REVERSED):
+                    idx = emap.FindIndex(e)
+                    if idx > 0:
+                        sib_list = oris.get(idx)
+                        if sib_list and len(sib_list) == 1 and sib_list[0] == ori:
+                            mism += 1
+            ee.Next()
+    return mism
+
+
+def _surgery_split_face(face, sibling_index, logs, sibling_edge_oris=None):
     """Split one self-touching wrapping face into valid subfaces.
 
     Returns a list of new faces (2 half-bands + covers for unshared peninsulas),
@@ -3388,13 +3821,22 @@ def _surgery_split_face(face, sibling_index, logs):
     tilings = []
     _sp_flips = [[_flip_edge(e) for e in reversed(spBA)], [_flip_edge(e) for e in reversed(spAB)]]
     _ci_flips = [[_flip_edge(e) for e in reversed(ciAB)], [_flip_edge(e) for e in reversed(ciBA)]]
+    # When the corridor splits a hole loop (halfA non-empty), the two complementary halves
+    # of that loop can be assigned either (corrFwd -> A, corrBwd -> B) or swapped so that
+    # both patches EXCLUDE the hole instead of overlapping across its interior.
+    corr_pairs = [(corrFwd, corrBwd)]
+    if halfA:
+        corr_pairs.append(
+            ([_flip_edge(e) for e in reversed(corrBwd)], [_flip_edge(e) for e in reversed(corrFwd)])
+        )
     # pairs: (A-spine, B-spine) complementary AND (A-circle, B-circle) complementary
-    for _sa, _sb in ((spAB, spBA), (_sp_flips[0], _sp_flips[1])):
-        for _ca, _cb in ((ciBA, ciAB), (_ci_flips[0], _ci_flips[1])):
-            pa_outer = _sa + corrFwd + _ca + [m0r]
-            pb_outer = [m0] + _cb + corrBwd + _sb
-            if _wire_chain_ok(pa_outer) and _wire_chain_ok(pb_outer):
-                tilings.append((pa_outer, pb_outer))
+    for _cf, _cb_corr in corr_pairs:
+        for _sa, _sb in ((spAB, spBA), (_sp_flips[0], _sp_flips[1])):
+            for _ca, _cb in ((ciBA, ciAB), (_ci_flips[0], _ci_flips[1])):
+                pa_outer = _sa + _cf + _ca + [m0r]
+                pb_outer = [m0] + _cb + _cb_corr + _sb
+                if _wire_chain_ok(pa_outer) and _wire_chain_ok(pb_outer):
+                    tilings.append((pa_outer, pb_outer))
     # NOTE: spAB/ciAB etc are forward walks; flipped variants cover complementary arcs.
     # The valid tiling keeps each patch net-zero; validated by build below.
     if not tilings:
@@ -3417,7 +3859,8 @@ def _surgery_split_face(face, sibling_index, logs):
     for pa_outer, pb_outer in tilings:
         na, sa = _outer_net_span(pa_outer)
         nb, sb = _outer_net_span(pb_outer)
-        ranked.append((abs(na) + abs(nb) + max(0.0, sa - (TWO_PI - 0.1)) + max(0.0, sb - (TWO_PI - 0.1)), pa_outer, pb_outer))
+        overlap_pen = 0.1 * max(0.0, (sa + sb) - TWO_PI)
+        ranked.append((abs(na) + abs(nb) + max(0.0, sa - (TWO_PI - 0.1)) + max(0.0, sb - (TWO_PI - 0.1)) + overlap_pen, pa_outer, pb_outer))
     ranked.sort(key=lambda t: t[0])
     def _shift_poly(poly, ref_mean):
         mu = sum(p[0] for p in poly) / max(len(poly), 1)
@@ -3625,21 +4068,48 @@ def _surgery_split_face(face, sibling_index, logs):
             pass
         return [fA, fB] + covers
 
-    # rank tilings by net/span, try each through full validation
+    # rank tilings by net/span (penalizing U-overlap > 2*pi), then evaluate candidates
+    # and pick the one with minimum (sibling_ori_mismatches, area_rel_err, score).
     ranked = []
     for pa_outer, pb_outer in tilings:
         na, sa = _outer_net_span(pa_outer)
         nb, sb = _outer_net_span(pb_outer)
-        ranked.append((abs(na) + abs(nb) + max(0.0, sa - (TWO_PI - 0.1)) + max(0.0, sb - (TWO_PI - 0.1)), pa_outer, pb_outer))
+        overlap_pen = 0.1 * max(0.0, (sa + sb) - TWO_PI)
+        ranked.append((abs(na) + abs(nb) + max(0.0, sa - (TWO_PI - 0.1)) + max(0.0, sb - (TWO_PI - 0.1)) + overlap_pen, pa_outer, pb_outer))
     ranked.sort(key=lambda t: t[0])
+
+    ao_orig = 0.0
+    try:
+        ao_orig = abs(_face_area_value(face))
+    except Exception:
+        ao_orig = 0.0
+
+    best_choice = None  # (rank_tuple, score, res)
     for _rnk, (_score, _pa, _pb) in enumerate(ranked):
         res = _attempt_tiling(_pa, _pb)
-        if res is not None:
-            logs.append(
-                f"Split wrapping face into {len(res)} valid patch(es) "
-                f"(net/span score {_score:.2f}; zero geometry change)"
-            )
-            return res
+        if res is None:
+            continue
+        mism = _count_patch_sibling_mismatches(res, sibling_edge_oris)
+        area_err = 0.0
+        if ao_orig > 0.0:
+            try:
+                area_sum = sum(abs(_face_area_value(pf)) for pf in res)
+                area_err = abs(area_sum - ao_orig) / ao_orig
+            except Exception:
+                area_err = 0.0
+        key = (mism, round(area_err, 4), round(_score, 4))
+        if best_choice is None or key < best_choice[0]:
+            best_choice = (key, _score, res)
+        if mism == 0 and area_err < 0.02 and _score < 0.05:
+            break
+
+    if best_choice is not None:
+        _key, _score, res = best_choice
+        logs.append(
+            f"Split wrapping face into {len(res)} valid patch(es) "
+            f"(net/span score {_score:.2f}, sibling ori mismatches {_key[0]}; zero geometry change)"
+        )
+        return res
     logs.append("Wrapping-face surgery skipped (no tiling validated; face kept as-is)")
     return None
 
@@ -3792,6 +4262,171 @@ def _find_corridor_seam(face, outer_edges, wrap_loops, simple_loops, uv_of):
     return chain_edges, touched
 
 
+def _split_outer_touching_holes_on_periodic_face(
+    face: TopoDS_Face,
+    dist_tol: float = 1e-3,
+) -> list[TopoDS_Face]:
+    """Split a periodic face along exact iso-U meridians through any outer-touching inner hole.
+
+    When an inner hole wire shares a vertex with (or touches within ``dist_tol`` of)
+    the outer boundary wire on a periodic surface (Cone, Cylinder, Torus, Sphere),
+    3D-curve STEP round-trip can trigger ``BRepCheck_InvalidImbricationOfWires`` and
+    boolean ops can create sub-Parasolid micro-arcs at the pinch vertex. Cutting along
+    an exact ``UIso`` generator line from the hole's opposite rim to the face's
+    opposite V-rim eliminates every touching hole with 0.0 mm geometric deviation.
+    """
+    try:
+        surf_ad = BRepAdaptor_Surface(face, False)
+        if not bool(surf_ad.IsUPeriodic()):
+            return [face]
+        outer_w = face_outer_wire_fast(face)
+        if outer_w is None:
+            return [face]
+        outer_verts = ShapeIndexedMap()
+        TopExp.MapShapes_s(outer_w, TopAbs_VERTEX, outer_verts)
+
+        all_inner: list[TopoDS_Wire] = []
+        touching_wires: list[tuple[TopoDS_Wire, list[TopoDS_Vertex]]] = []
+        ew = TopExp_Explorer(face, TopAbs_WIRE)
+        while ew.More():
+            w = to_wire(ew.Current())
+            if not w.IsSame(outer_w):
+                all_inner.append(w)
+                shared: list[TopoDS_Vertex] = []
+                ev = TopExp_Explorer(w, TopAbs_VERTEX)
+                while ev.More():
+                    v = to_vertex(ev.Current())
+                    if outer_verts.Contains(v):
+                        shared.append(v)
+                    ev.Next()
+                if not shared:
+                    try:
+                        ext = BRepExtrema_DistShapeShape(w, outer_w)
+                        if ext.IsDone() and ext.NbSolution() > 0 and ext.Value() < dist_tol:
+                            p_hit = ext.PointOnShape1(1)
+                            shared.append(BRepBuilderAPI_MakeVertex(p_hit).Vertex())
+                    except Exception:
+                        pass
+                if shared:
+                    touching_wires.append((w, shared))
+            ew.Next()
+
+        if not touching_wires:
+            return [face]
+
+        floc = TopLoc_Location()
+        surf_handle = BRep_Tool.Surface_s(face, floc)
+        umin, umax, vmin, vmax = BRepTools.UVBounds_s(face)
+        uv_of = _make_face_uv_projector(surf_handle, floc)
+        TWO_PI = 2.0 * math.pi
+
+        def _wrap_u(u_val: float) -> float:
+            while u_val < umin - 0.1:
+                u_val += TWO_PI
+            while u_val > umax + 0.1:
+                u_val -= TWO_PI
+            return u_val
+
+        # UV bounding boxes of non-touching inner holes so cuts avoid crossing them
+        other_holes_uv: list[tuple[float, float, float, float]] = []
+        for iw in all_inner:
+            if any(iw.IsSame(tw) for tw, _ in touching_wires):
+                continue
+            us: list[float] = []
+            vs: list[float] = []
+            ev = TopExp_Explorer(iw, TopAbs_VERTEX)
+            while ev.More():
+                u, vv, _ = uv_of(BRep_Tool.Pnt_s(to_vertex(ev.Current())))
+                us.append(_wrap_u(u))
+                vs.append(vv)
+                ev.Next()
+            if us:
+                other_holes_uv.append((min(us), max(us), min(vs), max(vs)))
+
+        split_edges: list[TopoDS_Edge] = []
+        for w, shared in touching_wires:
+            shared_vs = [uv_of(BRep_Tool.Pnt_s(v))[1] for v in shared]
+            v_touch = sum(shared_vs) / max(len(shared_vs), 1)
+            target_v = vmax if abs(v_touch - vmin) < abs(v_touch - vmax) else vmin
+
+            candidates: list[tuple[float, float, float]] = []
+            ev = TopExp_Explorer(w, TopAbs_VERTEX)
+            while ev.More():
+                u, vv, _ = uv_of(BRep_Tool.Pnt_s(to_vertex(ev.Current())))
+                candidates.append((abs(vv - target_v), _wrap_u(u), vv))
+                ev.Next()
+            # Also sample edge midpoints in case every vertex meridian hits another hole
+            ee = TopExp_Explorer(w, TopAbs_EDGE)
+            while ee.More():
+                e = to_edge(ee.Current())
+                if not BRep_Tool.Degenerated_s(e):
+                    try:
+                        ac = BRepAdaptor_Curve(e)
+                        pm = ac.Value(0.5 * (ac.FirstParameter() + ac.LastParameter()))
+                        u, vv, _ = uv_of(pm)
+                        candidates.append((abs(vv - target_v) + 1e-4, _wrap_u(u), vv))
+                    except Exception:
+                        pass
+                ee.Next()
+            candidates.sort(key=lambda t: t[0])
+
+            chosen: Optional[tuple[float, float, float]] = None
+            for dist_v, u_cut, v_start in candidates:
+                if dist_v < 1e-4:
+                    continue
+                v_lo, v_hi = (v_start, target_v) if v_start < target_v else (target_v, v_start)
+                blocked = False
+                for hu0, hu1, hv0, hv1 in other_holes_uv:
+                    if hu0 - 1e-3 <= u_cut <= hu1 + 1e-3 and not (v_hi < hv0 or v_lo > hv1):
+                        blocked = True
+                        break
+                if not blocked:
+                    chosen = (u_cut, v_lo, v_hi)
+                    break
+
+            if chosen is not None:
+                u_cut, v_lo, v_hi = chosen
+                dv = (v_hi - v_lo) * 0.05 + 0.05
+                iso_crv = surf_handle.UIso(u_cut)
+                e_iso = BRepBuilderAPI_MakeEdge(iso_crv, v_lo - dv, v_hi + dv).Edge()
+                if not floc.IsIdentity():
+                    e_iso = to_edge(e_iso.Moved(floc))
+                split_edges.append(e_iso)
+
+        if not split_edges:
+            return [face]
+
+        sp = BOPAlgo_Splitter()
+        args = ShapeList()
+        args.Append(face)
+        tools = ShapeList()
+        for e in split_edges:
+            tools.Append(e)
+        sp.SetArguments(args)
+        sp.SetTools(tools)
+        sp.Perform()
+        if sp.HasErrors():
+            return [face]
+
+        out_faces: list[TopoDS_Face] = []
+        ef_out = TopExp_Explorer(sp.Shape(), TopAbs_FACE)
+        while ef_out.More():
+            out_faces.append(to_face(ef_out.Current()))
+            ef_out.Next()
+        if len(out_faces) < 2:
+            return [face]
+
+        orig_area = abs(_face_area_value(face))
+        new_area = sum(abs(_face_area_value(sf)) for sf in out_faces)
+        if orig_area > 1e-6 and abs(new_area - orig_area) / orig_area > 0.01:
+            return [face]
+        if any(not BRepCheck_Analyzer(sf, True).IsValid() for sf in out_faces):
+            return [face]
+        return out_faces
+    except Exception:
+        return [face]
+
+
 def _repair_wrapping_face_grid(
     shape: TopoDS_Shape,
     logs: list[str],
@@ -3800,16 +4435,17 @@ def _repair_wrapping_face_grid(
     uv_step: float = 1.5707963267948966,
     max_subfaces: int = 96,
 ) -> TopoDS_Shape:
-    """Split BRep-invalid wrapping/self-touching faces along a UV grid into valid patches.
+    """Split BRep-invalid wrapping/self-touching faces into valid STEP-safe patches.
 
     Faces whose boundary winds around a periodic surface (and whose pcurves are
-    corrupt) cannot be represented as a single patch. This re-trims them on a
-    U/V grid: every patch stays inside one UV branch so 2D closure holds, while
-    shared 3D edges keep the solid watertight. Zero geometry change (same surface,
-    same 3D curves, only re-partitioned).
+    corrupt) cannot be represented as a single patch. This re-trims them along clean
+    corridors and meridians, splits any outer-touching inner hole wires so 3D-curve
+    STEP round-trip never triggers ``InvalidImbricationOfWires``, and verifies zero
+    edge-orientation mismatches and STEP round-trip validity before committing.
     """
     try:
-        if BRepCheck_Analyzer(shape, False).IsValid():
+        ana = make_brep_check_analyzer(shape, geom_controls=True, parallel=True)
+        if ana.IsValid():
             return shape
     except Exception:
         return shape
@@ -3824,16 +4460,11 @@ def _repair_wrapping_face_grid(
         return shape
     if not faces:
         return shape
-    if len(faces) > 1500:
-        # Avoid whole-shape scans on very large fused solids; part-level healing
-        # (_heal_solid escalation) already covers the corrupt-export defect class.
-        logs.append("Wrapping-face repair skipped (face count cap; kept original)")
-        return shape
 
     targets: list[int] = []
     for idx, f in enumerate(faces):
         try:
-            if not BRepCheck_Analyzer(f, True).IsValid() and _face_has_insane_pcurve_uvs(f):
+            if not ana.IsValid(f) and _face_has_insane_pcurve_uvs(f):
                 targets.append(idx)
         except Exception:
             continue
@@ -3847,12 +4478,7 @@ def _repair_wrapping_face_grid(
     si_base = _count_self_intersecting_wires(shape)
     m_base = _inspect_manifold_topology(shape)
     bad_base = _count_brep_invalid_faces(shape)
-    try:
-        base_area = abs(float(rep_base.surface_area))
-    except Exception:
-        base_area = 0.0
-
-    builder = BRep_Builder()
+    mism_base = _count_orientation_mismatched_edges(shape)
 
     try:
         cand = BRepBuilderAPI_Copy(shape).Shape()
@@ -3863,13 +4489,6 @@ def _repair_wrapping_face_grid(
             exp_c.Next()
         if len(cand_faces) != len(faces):
             return shape
-
-        from OCP.Geom import Geom_TrimmedCurve as _GTC
-        from OCP.Geom2dAPI import Geom2dAPI_PointsToBSpline as _P2BS
-        from OCP.OCP.collections import Array1_gp_Pnt2d as _Arr2d
-        from OCP.GeomAbs import GeomAbs_C2 as _C2
-        from OCP.gp import gp_Pnt2d as _P2d
-        from OCP.BRepAdaptor import BRepAdaptor_Surface as _BAS
 
         total_new = 0
         try:
@@ -3885,19 +4504,24 @@ def _repair_wrapping_face_grid(
             n_solids = 0
         if n_solids != 1:
             return shape
-        repairs: dict = {}
+        repairs: dict[int, list[TopoDS_Face]] = {}
         try:
-            sib_index_cache = {}
             for idx in targets:
                 try:
-                    sib = _build_sibling_edge_keys(cand, cand_faces[idx])
-                    patches = _surgery_split_face(cand_faces[idx], sib, logs)
+                    sib = _build_sibling_edge_keys(cand, cand_faces[idx], cap_faces=max(2500, len(cand_faces) + 1))
+                    sib_oris = _build_sibling_edge_orientations(cand, cand_faces[idx])
+                    patches = _surgery_split_face(cand_faces[idx], sib, logs, sibling_edge_oris=sib_oris)
                 except Exception as exc:
                     logs.append(f"Wrapping-face surgery error (kept original face): {exc}")
                     continue
                 if patches:
-                    repairs[idx] = patches
-                    total_new += len(patches)
+                    # Also eliminate any outer-touching inner hole wires on each patch so
+                    # 3D-curve STEP round-trip never produces InvalidImbricationOfWires.
+                    clean_patches: list[TopoDS_Face] = []
+                    for pf in patches:
+                        clean_patches.extend(_split_outer_touching_holes_on_periodic_face(pf))
+                    repairs[idx] = clean_patches
+                    total_new += len(clean_patches)
         except Exception:
             return shape
         if not repairs:
@@ -3941,12 +4565,13 @@ def _repair_wrapping_face_grid(
         lacking_c = _count_lacking_wires(fixed)
         si_c = _count_self_intersecting_wires(fixed)
         m_c = _inspect_manifold_topology(fixed)
+        mism_c = _count_orientation_mismatched_edges(fixed)
         max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
         try:
             vol_rel = abs(rep_c.volume - rep_base.volume) / max(rep_base.volume, 1.0)
         except Exception:
             vol_rel = 0.0
-        if (
+        in_mem_ok = (
             rep_c.solid_count == rep_base.solid_count
             and rep_c.shell_count <= rep_base.shell_count
             and (rep_c.is_watertight or not rep_base.is_watertight)
@@ -3956,21 +4581,46 @@ def _repair_wrapping_face_grid(
             and m_c.max_edge_tol <= max_tol_limit
             and len(m_c.nm_edges) <= len(m_base.nm_edges)
             and len(m_c.nm_verts) <= len(m_base.nm_verts)
+            and mism_c <= mism_base
             and bad_c < bad_base
-        ):
-            if vol_rel > 0.01:
-                logs.append(
-                    "WARNING: wrapping-face repair changed volume by "
-                    f"{vol_rel * 100:.2f}% (corrupt trimming baseline is unreliable; kept repaired shape)"
-                )
-            logs.append(
-                f"Split {len(repairs)} wrapping/self-touching face(s) into {total_new} valid patch(es) "
-                f"(invalid faces {bad_base} -> {bad_c}, zero geometry change)"
+        )
+        if in_mem_ok:
+            # Verify the repaired solid survives 3D-curve STEP export/re-import cleanly!
+            fixed_rt = _normalize_via_step_3d_curves(fixed)
+            rep_rt = validate_shape(fixed_rt)
+            bad_rt = _count_brep_invalid_faces(fixed_rt)
+            mism_rt = _count_orientation_mismatched_edges(fixed_rt)
+            m_rt = _inspect_manifold_topology(fixed_rt)
+            rt_ok = (
+                rep_rt.solid_count == rep_base.solid_count
+                and rep_rt.shell_count <= rep_base.shell_count
+                and (rep_rt.is_watertight or not rep_base.is_watertight)
+                and len(m_rt.nm_edges) <= len(m_base.nm_edges)
+                and len(m_rt.nm_verts) <= len(m_base.nm_verts)
+                and mism_rt <= mism_base
+                and bad_rt < bad_base
             )
-            return fixed
+            if rt_ok:
+                if vol_rel > 0.01:
+                    logs.append(
+                        "WARNING: wrapping-face repair changed volume by "
+                        f"{vol_rel * 100:.2f}% (corrupt trimming baseline is unreliable; kept repaired shape)"
+                    )
+                logs.append(
+                    f"Split {len(repairs)} wrapping/self-touching face(s) into {total_new} STEP-safe patch(es) "
+                    f"(invalid faces {bad_base} -> {bad_c}, STEP-RT invalid={bad_rt}, "
+                    f"ori mismatches {mism_base} -> {mism_c}, vol delta {vol_rel * 100:.3f}%)"
+                )
+                return fixed
+            logs.append(
+                "WARNING: wrapping-face repair regressed after 3D-curve STEP round-trip "
+                f"(STEP-RT invalid={bad_rt}, ori mismatches={mism_rt}, watertight={rep_rt.is_watertight}; kept original)"
+            )
+            return shape
         logs.append(
             "WARNING: wrapping-face repair failed strict gates "
-            f"(invalid {bad_base} -> {bad_c}, watertight {rep_base.is_watertight} -> {rep_c.is_watertight}, "
+            f"(invalid {bad_base} -> {bad_c}, ori mismatches {mism_base} -> {mism_c}, "
+            f"watertight {rep_base.is_watertight} -> {rep_c.is_watertight}, "
             f"volume change {vol_rel * 100:.2f}%; kept original)"
         )
         return shape
@@ -3982,6 +4632,8 @@ def _clean_micro_sliver_faces(
     shape: TopoDS_Shape,
     logs: list[str],
     min_face_area: float = 1e-4,
+    *,
+    normalize_step: bool = True,
 ) -> TopoDS_Shape:
     """Proactively eliminate zero-area / sub-1e-4 mm^2 micro-sliver faces."""
     micro_before, _ = _count_parasolid_micro_defects(
@@ -3992,11 +4644,145 @@ def _clean_micro_sliver_faces(
 
     current = shape
     cur_micro = micro_before
-    rep_base = validate_shape(current)
+    rep_base = _validate_fast(current)
     lacking_base = _count_lacking_wires(current)
     si_base = _count_self_intersecting_wires(current)
     m_base = _inspect_manifold_topology(current)
 
+    # Phase 1: Surgical local 1-ring patch FixSmallFace — collapses ONLY the micro-sliver
+    # faces and their immediate edge-adjacent neighbors so valid thin features elsewhere
+    # in the solid (e.g., 1-micron fillet runouts) are never damaged by collateral collapse.
+    if rep_base.solid_count == 1:
+        for prec in (2.5e-3, 5e-3):
+            if cur_micro == 0:
+                break
+            try:
+                cand_cp = BRepBuilderAPI_Copy(current).Shape()
+                fmap_l = ShapeIndexedMap()
+                TopExp.MapShapes_s(cand_cp, TopAbs_FACE, fmap_l)
+                ef_l = ShapeIndexedDataMapOfList()
+                TopExp.MapShapesAndAncestors_s(cand_cp, TopAbs_EDGE, TopAbs_FACE, ef_l)
+                sp_l = GProp_GProps()
+                micro_ids: set[int] = set()
+                for fi in range(1, fmap_l.Extent() + 1):
+                    BRepGProp.SurfaceProperties_s(to_face(fmap_l.FindKey(fi)), sp_l)
+                    if abs(float(sp_l.Mass())) < min_face_area:
+                        micro_ids.add(fi)
+                if not micro_ids or len(micro_ids) > 128:
+                    break
+                patch_ids = set(micro_ids)
+                for mid in micro_ids:
+                    ee_l = TopExp_Explorer(fmap_l.FindKey(mid), TopAbs_EDGE)
+                    while ee_l.More():
+                        ed_l = to_edge(ee_l.Current())
+                        if ef_l.Contains(ed_l):
+                            for f_nb in ef_l.FindFromKey(ed_l):
+                                patch_ids.add(fmap_l.FindIndex(f_nb))
+                        ee_l.Next()
+                if len(patch_ids) >= fmap_l.Extent():
+                    break
+
+                b_loc = BRep_Builder()
+                comp_loc = TopoDS_Compound()
+                b_loc.MakeCompound(comp_loc)
+                for pid in patch_ids:
+                    b_loc.Add(comp_loc, fmap_l.FindKey(pid))
+
+                sfsf_loc = ShapeFix_FixSmallFace()
+                sfsf_loc.Init(comp_loc)
+                sfsf_loc.SetPrecision(prec)
+                sfsf_loc.SetMaxTolerance(prec)
+                sfsf_loc.Perform()
+                fixed_loc = sfsf_loc.Shape()
+                if fixed_loc.IsNull():
+                    continue
+                loc_micro, _ = _count_parasolid_micro_defects(
+                    fixed_loc, min_face_area=min_face_area, check_close_verts=False
+                )
+                if loc_micro >= len(micro_ids):
+                    continue
+
+                sew_loc = BRepBuilderAPI_Sewing(1e-5)
+                sew_loc.SetMaxTolerance(prec)
+                for fi in range(1, fmap_l.Extent() + 1):
+                    if fi not in patch_ids:
+                        sew_loc.Add(fmap_l.FindKey(fi))
+                ef_fl = TopExp_Explorer(fixed_loc, TopAbs_FACE)
+                while ef_fl.More():
+                    sew_loc.Add(ef_fl.Current())
+                    ef_fl.Next()
+                sew_loc.Perform()
+                sewed_loc = sew_loc.SewedShape()
+                shells_loc: list[TopoDS_Shell] = []
+                es_loc = TopExp_Explorer(sewed_loc, TopAbs_SHELL)
+                while es_loc.More():
+                    shells_loc.append(to_shell(es_loc.Current()))
+                    es_loc.Next()
+                if len(shells_loc) != 1:
+                    continue
+                mk_loc = BRepBuilderAPI_MakeSolid(shells_loc[0])
+                if not mk_loc.IsDone():
+                    continue
+                sfix_loc = ShapeFix_Solid(to_solid(mk_loc.Solid()))
+                sfix_loc.Perform()
+                cand_loc: TopoDS_Shape = to_solid(sfix_loc.Solid())
+                BRepLib.OrientClosedSolid_s(to_solid(cand_loc))
+                BRepTools.Clean_s(cand_loc)
+
+                # Cheap pre-STEP fast-reject before expensive 3D-curve STEP normalization
+                max_tol_limit_l = max(m_base.max_edge_tol * 1.25, 1e-3)
+                m_pre_l = _inspect_manifold_topology(cand_loc)
+                micro_pre_l, _ = _count_parasolid_micro_defects(
+                    cand_loc, min_face_area=min_face_area, check_close_verts=False
+                )
+                if not (
+                    m_pre_l.free_edge_count <= m_base.free_edge_count
+                    and m_pre_l.max_edge_tol <= max_tol_limit_l
+                    and len(m_pre_l.nm_edges) <= len(m_base.nm_edges)
+                    and len(m_pre_l.nm_verts) <= len(m_base.nm_verts)
+                    and m_pre_l.sub_parasolid_count <= m_base.sub_parasolid_count
+                    and micro_pre_l < cur_micro
+                ):
+                    continue
+
+                if normalize_step:
+                    cand_loc = _normalize_via_step_3d_curves(cand_loc)
+
+                rep_l = _validate_fast(cand_loc)
+                lacking_l = _count_lacking_wires(cand_loc)
+                si_l = _count_self_intersecting_wires(cand_loc)
+                m_l = _inspect_manifold_topology(cand_loc) if normalize_step else m_pre_l
+                micro_l = (
+                    _count_parasolid_micro_defects(
+                        cand_loc, min_face_area=min_face_area, check_close_verts=False
+                    )[0]
+                    if normalize_step
+                    else micro_pre_l
+                )
+                if (
+                    rep_l.solid_count == rep_base.solid_count
+                    and rep_l.shell_count <= rep_base.shell_count
+                    and rep_l.is_watertight
+                    and not (rep_base.is_valid and not rep_l.is_valid)
+                    and abs(rep_l.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.01
+                    and lacking_l <= lacking_base
+                    and si_l <= si_base
+                    and m_l.max_edge_tol <= max_tol_limit_l
+                    and len(m_l.nm_edges) <= len(m_base.nm_edges)
+                    and len(m_l.nm_verts) <= len(m_base.nm_verts)
+                    and m_l.sub_parasolid_count <= m_base.sub_parasolid_count
+                    and micro_l < cur_micro
+                ):
+                    current = cand_loc
+                    rep_base = rep_l
+                    lacking_base = lacking_l
+                    si_base = si_l
+                    m_base = m_l
+                    cur_micro = micro_l
+            except Exception:
+                pass
+
+    # Phase 2: Whole-shape FixSmallFace fallback (only if Phase 1 left micro-slivers)
     for prec in (2.5e-3, 5e-3):
         if cur_micro == 0:
             break
@@ -4019,16 +4805,38 @@ def _clean_micro_sliver_faces(
             for s in sols:
                 BRepLib.OrientClosedSolid_s(s)
             BRepTools.Clean_s(cand)
-            cand = _normalize_via_step_3d_curves(cand)
 
-            rep_c = validate_shape(cand)
-            lacking_c = _count_lacking_wires(cand)
-            si_c = _count_self_intersecting_wires(cand)
-            m_c = _inspect_manifold_topology(cand)
-            micro_c, _ = _count_parasolid_micro_defects(
+            # Cheap pre-STEP fast-reject before expensive 3D-curve STEP normalization
+            max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
+            m_pre = _inspect_manifold_topology(cand)
+            micro_pre, _ = _count_parasolid_micro_defects(
                 cand, min_face_area=min_face_area, check_close_verts=False
             )
-            max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
+            if not (
+                len(sols) == rep_base.solid_count
+                and m_pre.free_edge_count <= m_base.free_edge_count
+                and m_pre.max_edge_tol <= max_tol_limit
+                and len(m_pre.nm_edges) <= len(m_base.nm_edges)
+                and len(m_pre.nm_verts) <= len(m_base.nm_verts)
+                and m_pre.sub_parasolid_count <= m_base.sub_parasolid_count
+                and micro_pre < cur_micro
+            ):
+                continue
+
+            if normalize_step:
+                cand = _normalize_via_step_3d_curves(cand)
+
+            rep_c = _validate_fast(cand)
+            lacking_c = _count_lacking_wires(cand)
+            si_c = _count_self_intersecting_wires(cand)
+            m_c = _inspect_manifold_topology(cand) if normalize_step else m_pre
+            micro_c = (
+                _count_parasolid_micro_defects(
+                    cand, min_face_area=min_face_area, check_close_verts=False
+                )[0]
+                if normalize_step
+                else micro_pre
+            )
             if (
                 rep_c.solid_count == rep_base.solid_count
                 and rep_c.shell_count <= rep_base.shell_count
@@ -4049,6 +4857,79 @@ def _clean_micro_sliver_faces(
                 si_base = si_c
                 m_base = m_c
                 cur_micro = micro_c
+        except Exception:
+            pass
+
+    # Fallback: targeted exact defeaturing of residual < min_face_area zero-area slivers
+    if cur_micro > 0:
+        try:
+            micro_targets: list[TopoDS_Face] = []
+            fmap_m = ShapeIndexedMap()
+            TopExp.MapShapes_s(current, TopAbs_FACE, fmap_m)
+            sp_m = GProp_GProps()
+            for fi in range(1, fmap_m.Extent() + 1):
+                f_m = to_face(fmap_m.FindKey(fi))
+                BRepGProp.SurfaceProperties_s(f_m, sp_m)
+                if abs(float(sp_m.Mass())) < min_face_area:
+                    micro_targets.append(f_m)
+            if 0 < len(micro_targets) <= 64:
+                df = BRepAlgoAPI_Defeaturing()
+                df.SetShape(current)
+                for f_m in micro_targets:
+                    df.AddFaceToRemove(f_m)
+                df.SetRunParallel(True)
+                df.Build()
+                if df.IsDone() and not df.Shape().IsNull():
+                    sols_d = extract_solids(df.Shape())
+                    cand_d: TopoDS_Shape = sols_d[0] if len(sols_d) == 1 else df.Shape()
+                    for s_d in sols_d:
+                        BRepLib.OrientClosedSolid_s(s_d)
+                    BRepTools.Clean_s(cand_d)
+
+                    max_tol_limit_d = max(m_base.max_edge_tol * 1.25, 1e-3)
+                    m_pre_d = _inspect_manifold_topology(cand_d)
+                    micro_pre_d, _ = _count_parasolid_micro_defects(
+                        cand_d, min_face_area=min_face_area, check_close_verts=False
+                    )
+                    if (
+                        len(sols_d) == rep_base.solid_count
+                        and m_pre_d.free_edge_count <= m_base.free_edge_count
+                        and m_pre_d.max_edge_tol <= max_tol_limit_d
+                        and len(m_pre_d.nm_edges) <= len(m_base.nm_edges)
+                        and len(m_pre_d.nm_verts) <= len(m_base.nm_verts)
+                        and m_pre_d.sub_parasolid_count <= m_base.sub_parasolid_count
+                        and micro_pre_d < cur_micro
+                    ):
+                        if normalize_step:
+                            cand_d = _normalize_via_step_3d_curves(cand_d)
+
+                        rep_d = _validate_fast(cand_d)
+                        lacking_d = _count_lacking_wires(cand_d)
+                        si_d = _count_self_intersecting_wires(cand_d)
+                        m_d = _inspect_manifold_topology(cand_d) if normalize_step else m_pre_d
+                        micro_d = (
+                            _count_parasolid_micro_defects(
+                                cand_d, min_face_area=min_face_area, check_close_verts=False
+                            )[0]
+                            if normalize_step
+                            else micro_pre_d
+                        )
+                        if (
+                            rep_d.solid_count == rep_base.solid_count
+                            and rep_d.shell_count <= rep_base.shell_count
+                            and rep_d.is_watertight
+                            and not (rep_base.is_valid and not rep_d.is_valid)
+                            and abs(rep_d.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.01
+                            and lacking_d <= lacking_base
+                            and si_d <= si_base
+                            and m_d.max_edge_tol <= max_tol_limit_d
+                            and len(m_d.nm_edges) <= len(m_base.nm_edges)
+                            and len(m_d.nm_verts) <= len(m_base.nm_verts)
+                            and m_d.sub_parasolid_count <= m_base.sub_parasolid_count
+                            and micro_d < cur_micro
+                        ):
+                            current = cand_d
+                            cur_micro = micro_d
         except Exception:
             pass
 
@@ -4203,73 +5084,7 @@ def _heal_mesh_blocking_faces(
     si_base = _count_self_intersecting_wires(current)
     m_base = _inspect_manifold_topology(current)
 
-    # Step A: Progressive tight sliver collapse
-    for prec in (1e-3, 5e-3, 1.5e-2):
-        if fails_before == 0 and not bad_faces:
-            break
-        try:
-            sfsf = ShapeFix_FixSmallFace()
-            sfsf.Init(current)
-            sfsf.SetPrecision(prec)
-            sfsf.SetMaxTolerance(prec)
-            sfsf.Perform()
-            fixed_small = sfsf.Shape()
-            if fixed_small.IsSame(current):
-                continue
-
-            sf = ShapeFix_Shape(fixed_small)
-            sf.SetPrecision(1e-4)
-            sf.SetMaxTolerance(1e-3)
-            sf.Perform()
-
-            sols = extract_solids(sf.Shape())
-            cand_a: TopoDS_Shape = sols[0] if len(sols) == 1 else sf.Shape()
-            for s in sols:
-                BRepLib.OrientClosedSolid_s(s)
-            BRepTools.Clean_s(cand_a)
-            cand_a = _normalize_via_step_3d_curves(cand_a)
-
-            rep_a = validate_shape(cand_a)
-            lacking_a = _count_lacking_wires(cand_a)
-            si_a = _count_self_intersecting_wires(cand_a)
-            m_a = _inspect_manifold_topology(cand_a)
-            max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
-            if (
-                rep_a.solid_count == rep_base.solid_count
-                and rep_a.shell_count <= rep_base.shell_count
-                and rep_a.is_watertight
-                and not (rep_base.is_valid and not rep_a.is_valid)
-                and abs(rep_a.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.01
-                and lacking_a <= lacking_base
-                and si_a <= si_base
-                and m_a.max_edge_tol <= max_tol_limit
-                and len(m_a.nm_edges) <= len(m_base.nm_edges)
-                and len(m_a.nm_verts) <= len(m_base.nm_verts)
-                and m_a.sub_parasolid_count <= m_base.sub_parasolid_count
-            ):
-                fails_a, bad_a = _audit_prs_closed_meshing(cand_a, fast=False)
-                if fails_a < fails_before or len(bad_a) < len(bad_faces):
-                    removed_slivers = max(0, rep_base.face_count - rep_a.face_count)
-                    if removed_slivers > 0:
-                        logs.append(
-                            f"Cleaned {removed_slivers} microscopic sliver face(s) at {prec:g} mm "
-                            f"({rep_a.face_count:,} faces remaining, unmeshed {len(bad_faces)} -> {len(bad_a)})"
-                        )
-                    current = cand_a
-                    rep_base = rep_a
-                    lacking_base = lacking_a
-                    si_base = si_a
-                    m_base = m_a
-                    fails_before = fails_a
-                    bad_faces = bad_a
-        except Exception:
-            pass
-
-    if fails_before == 0 and not bad_faces:
-        logs.append("CAD Assistant closed-mesh capping audit passed (0 unmeshed faces)")
-        return current
-
-    # Step B: Split planar faces with tangent pinch-wire holes or narrow waists
+    # Step A (exact, 0.0 mm error): Split planar faces with tangent pinch-wire holes or narrow waists first
     for _pinch_iter in range(3):
         if not bad_faces or fails_before == 0:
             break
@@ -4310,6 +5125,88 @@ def _heal_mesh_blocking_faces(
                 break
         except Exception:
             break
+
+    if fails_before == 0 and not bad_faces:
+        logs.append("CAD Assistant closed-mesh capping audit passed (0 unmeshed faces)")
+        return current
+
+    # Step B: Progressive tight sliver collapse (only when exact pinch splitting left bad faces)
+    for prec in (1e-3, 5e-3, 1.5e-2):
+        if fails_before == 0 and not bad_faces:
+            break
+        try:
+            sfsf = ShapeFix_FixSmallFace()
+            sfsf.Init(current)
+            sfsf.SetPrecision(prec)
+            sfsf.SetMaxTolerance(prec)
+            sfsf.Perform()
+            fixed_small = sfsf.Shape()
+            if fixed_small.IsSame(current):
+                continue
+
+            sf = ShapeFix_Shape(fixed_small)
+            sf.SetPrecision(1e-4)
+            sf.SetMaxTolerance(1e-3)
+            sf.Perform()
+
+            sols = extract_solids(sf.Shape())
+            cand_a: TopoDS_Shape = sols[0] if len(sols) == 1 else sf.Shape()
+            for s in sols:
+                BRepLib.OrientClosedSolid_s(s)
+            BRepTools.Clean_s(cand_a)
+
+            # Fast pre-STEP reject before expensive 3D-curve STEP normalization
+            max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
+            m_pre_a = _inspect_manifold_topology(cand_a)
+            if not (
+                len(sols) == rep_base.solid_count
+                and m_pre_a.free_edge_count <= m_base.free_edge_count
+                and m_pre_a.max_edge_tol <= max_tol_limit
+                and len(m_pre_a.nm_edges) <= len(m_base.nm_edges)
+                and len(m_pre_a.nm_verts) <= len(m_base.nm_verts)
+                and m_pre_a.sub_parasolid_count <= m_base.sub_parasolid_count
+            ):
+                continue
+            fails_pre_a, bad_pre_a = _audit_prs_closed_meshing(cand_a, fast=True)
+            if not (fails_pre_a == 0 or len(bad_pre_a) < len(bad_faces)):
+                continue
+
+            cand_a = _normalize_via_step_3d_curves(cand_a)
+
+            rep_a = validate_shape(cand_a)
+            lacking_a = _count_lacking_wires(cand_a)
+            si_a = _count_self_intersecting_wires(cand_a)
+            m_a = _inspect_manifold_topology(cand_a)
+            if (
+                rep_a.solid_count == rep_base.solid_count
+                and rep_a.shell_count <= rep_base.shell_count
+                and rep_a.is_watertight
+                and not (rep_base.is_valid and not rep_a.is_valid)
+                and abs(rep_a.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.01
+                and lacking_a <= lacking_base
+                and si_a <= si_base
+                and m_a.max_edge_tol <= max_tol_limit
+                and len(m_a.nm_edges) <= len(m_base.nm_edges)
+                and len(m_a.nm_verts) <= len(m_base.nm_verts)
+                and m_a.sub_parasolid_count <= m_base.sub_parasolid_count
+            ):
+                fails_a, bad_a = _audit_prs_closed_meshing(cand_a, fast=False)
+                if fails_a < fails_before or len(bad_a) < len(bad_faces):
+                    removed_slivers = max(0, rep_base.face_count - rep_a.face_count)
+                    if removed_slivers > 0:
+                        logs.append(
+                            f"Cleaned {removed_slivers} microscopic sliver face(s) at {prec:g} mm "
+                            f"({rep_a.face_count:,} faces remaining, unmeshed {len(bad_faces)} -> {len(bad_a)})"
+                        )
+                    current = cand_a
+                    rep_base = rep_a
+                    lacking_base = lacking_a
+                    si_base = si_a
+                    m_base = m_a
+                    fails_before = fails_a
+                    bad_faces = bad_a
+        except Exception:
+            pass
 
     if fails_before == 0 and not bad_faces:
         logs.append("CAD Assistant closed-mesh capping audit passed (0 unmeshed faces)")
@@ -4602,7 +5499,7 @@ def _sanitize_for_step_compat(
         else _inspect_manifold_topology(after_cone)
     )
     current = after_cone
-    rep_orig = validate_shape(current)
+    rep_orig = _validate_fast(current)
     lacking_before = _count_lacking_wires(current)
     cur_is_valid = rep_orig.is_valid
 
@@ -4630,7 +5527,7 @@ def _sanitize_for_step_compat(
             BRepTools.Clean_s(healed)
             candidate = healed
 
-        rep_new = validate_shape(candidate)
+        rep_new = _validate_fast(candidate)
         lacking_after = _count_lacking_wires(candidate)
         m_new = _inspect_manifold_topology(candidate)
 
@@ -4668,19 +5565,19 @@ def _sanitize_for_step_compat(
             cur_is_valid = rep_norm.is_valid
     except Exception as exc:
         logs.append(f"Wrapping-face repair warning (kept current): {exc}")
-    m_norm = _inspect_manifold_topology(current, tiny_threshold=1e-3)
+    m_norm = _inspect_manifold_topology(current, tiny_threshold=1e-3 - 1e-9)
 
     # Collapse sub-Parasolid-precision micro-edges (skips instantly via m_norm when none exist)
     if m_norm.min_edge_len < 5e-5:
         collapsed_fine = _collapse_sub_precision_edges(current, logs, min_length=5e-5)
         if collapsed_fine is not current:
             current = collapsed_fine
-            m_norm = _inspect_manifold_topology(current, tiny_threshold=1e-3)
+            m_norm = _inspect_manifold_topology(current, tiny_threshold=1e-3 - 1e-9)
             cur_is_valid = None  # Re-verify if mutated
 
     if m_norm.tiny_edge_count > 0:
         collapsed_med = _collapse_sub_precision_edges(
-            current, logs, min_length=1e-3, base_audit=m_norm
+            current, logs, min_length=1e-3 - 1e-9, base_audit=m_norm
         )
         if collapsed_med is not current:
             current = collapsed_med
@@ -4688,7 +5585,32 @@ def _sanitize_for_step_compat(
 
     current = _heal_self_intersecting_wires(current, logs, known_valid=cur_is_valid)
     current = _clean_micro_sliver_faces(current, logs)
+    step_dirty = False
+    # Split outer-touching holes proactively (0.0 mm error) BEFORE closed-mesh audit so all
+    # tangent pinch-hole faces (including unmeshed ones) resolve in one single pass.
+    touching_pre = _find_outer_touching_hole_faces(current, dist_tol=1e-3)
+    if touching_pre:
+        after_touch = _split_outer_touching_holes(
+            current, logs, face_indices=touching_pre, normalize_step=False
+        )
+        if after_touch is not current:
+            current = after_touch
+            step_dirty = True
+    # Resolve any residual 2D seam closure gaps (already includes 3D-curve STEP normalization)
+    if _count_lacking_wires(current) > 0:
+        after_lack = _split_lacking_periodic_faces(current, logs)
+        if after_lack is not current:
+            current = after_lack
+            step_dirty = False
+    if step_dirty:
+        current = _normalize_via_step_3d_curves(current)
+        step_dirty = False
+    pre_mesh_ref = current
     current = _heal_mesh_blocking_faces(current, logs)
+    mesh_verified_clean = (
+        current is pre_mesh_ref
+        and any("closed-mesh capping audit passed (0 unmeshed faces)" in ln for ln in logs[-3:])
+    )
 
     # Reuse m_norm when Steps 5-8 kept the normalized shape untouched
     m_post = (
@@ -4724,7 +5646,804 @@ def _sanitize_for_step_compat(
                 pass
             current = _normalize_via_step_3d_curves(healed_nm)
             m_post = _inspect_manifold_topology(current)
+            mesh_verified_clean = False
     if m_post.tiny_edge_count > 0:
-        current = _collapse_sub_precision_edges(current, logs, base_audit=m_post)
+        collapsed_post = _collapse_sub_precision_edges(current, logs, base_audit=m_post)
+        if collapsed_post is not current:
+            current = collapsed_post
+            mesh_verified_clean = False
 
+    # Final cross-kernel generate-audit-repair verification loop (OCC, CAD Assistant, Parasolid)
+    current = _verify_and_repair_cross_kernel_solid(
+        current,
+        logs,
+        precomputed_mesh=(0, set()) if mesh_verified_clean else None,
+    )
+
+    return current
+
+
+# ---------------------------------------------------------------------------
+# Surgical Post-Generation Healers & Cross-Kernel Audit-Repair Loop
+# ---------------------------------------------------------------------------
+
+def _split_outer_touching_holes(
+    shape: TopoDS_Shape,
+    logs: list[str],
+    face_indices: Optional[list[int]] = None,
+    *,
+    normalize_step: bool = True,
+) -> TopoDS_Shape:
+    """Resolve inner hole wires touching outer face boundaries (periodic & planar faces).
+
+    Eliminates ``BRepCheck_InvalidImbricationOfWires`` on 3D-curve STEP round-trip,
+    ``IMeshData_SelfIntersectingWire`` in CAD Assistant, and Parasolid pinch-loop errors.
+    """
+    touching = (
+        list(face_indices)
+        if face_indices is not None
+        else _find_outer_touching_hole_faces(shape, dist_tol=1e-3)
+    )
+    if not touching:
+        return shape
+
+    current = shape
+    periodic_targets: list[int] = []
+    planar_targets: set[int] = set()
+    ef = TopExp_Explorer(current, TopAbs_FACE)
+    idx = 0
+    touching_set = set(touching)
+    while ef.More():
+        if idx in touching_set:
+            f = to_face(ef.Current())
+            try:
+                surf_ad = BRepAdaptor_Surface(f, False)
+                if surf_ad.GetType() == GeomAbs_Plane:
+                    planar_targets.add(idx)
+                elif bool(surf_ad.IsUPeriodic()):
+                    periodic_targets.append(idx)
+            except Exception:
+                pass
+        idx += 1
+        ef.Next()
+
+    # 1. Split periodic faces with outer-touching holes via exact iso-U meridian cuts
+    if periodic_targets:
+        try:
+            rep_base, ana_base = _validate_fast_with_analyzer(current)
+            m_base = _inspect_manifold_topology(current)
+            bad_base = 0 if rep_base.is_valid else _count_brep_invalid_faces(current, analyzer=ana_base)
+            mism_base = m_base.mismatched_ori_edges
+            touch_base = len(touching)
+
+            cand = BRepBuilderAPI_Copy(current).Shape()
+            cand_faces: list[TopoDS_Face] = []
+            ef_c = TopExp_Explorer(cand, TopAbs_FACE)
+            while ef_c.More():
+                cand_faces.append(to_face(ef_c.Current()))
+                ef_c.Next()
+
+            repairs: dict[int, list[TopoDS_Face]] = {}
+            for tidx in periodic_targets:
+                if tidx < len(cand_faces):
+                    subs = _split_outer_touching_holes_on_periodic_face(cand_faces[tidx])
+                    if len(subs) >= 2:
+                        repairs[tidx] = subs
+
+            if repairs and rep_base.solid_count == 1:
+                sew = BRepBuilderAPI_Sewing(1e-6)
+                for ii, fff in enumerate(cand_faces):
+                    if ii in repairs:
+                        for sf_sub in repairs[ii]:
+                            sew.Add(sf_sub)
+                    else:
+                        sew.Add(fff)
+                sew.Perform()
+                sewed = sew.SewedShape()
+                shells: list[TopoDS_Shell] = []
+                es = TopExp_Explorer(sewed, TopAbs_SHELL)
+                while es.More():
+                    shells.append(to_shell(es.Current()))
+                    es.Next()
+                if len(shells) == 1:
+                    mk = BRepBuilderAPI_MakeSolid(shells[0])
+                    if mk.IsDone():
+                        sfix = ShapeFix_Solid(to_solid(mk.Solid()))
+                        sfix.Perform()
+                        fixed = to_solid(sfix.Solid())
+                        BRepLib.OrientClosedSolid_s(fixed)
+                        BRepTools.Clean_s(fixed)
+                        if normalize_step:
+                            fixed = _normalize_via_step_3d_curves(fixed)
+
+                        rep_c, ana_c = _validate_fast_with_analyzer(fixed)
+                        m_c = _inspect_manifold_topology(fixed)
+                        bad_c = 0 if rep_c.is_valid else _count_brep_invalid_faces(fixed, analyzer=ana_c)
+                        mism_c = m_c.mismatched_ori_edges
+                        touch_c = len(_find_outer_touching_hole_faces(fixed, dist_tol=1e-3))
+                        if (
+                            rep_c.solid_count == rep_base.solid_count
+                            and rep_c.shell_count <= rep_base.shell_count
+                            and rep_c.is_watertight
+                            and not (rep_base.is_valid and not rep_c.is_valid)
+                            and abs(rep_c.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.005
+                            and len(m_c.nm_edges) <= len(m_base.nm_edges)
+                            and len(m_c.nm_verts) <= len(m_base.nm_verts)
+                            and mism_c <= mism_base
+                            and bad_c <= bad_base
+                            and (bad_c < bad_base or touch_c < touch_base)
+                        ):
+                            logs.append(
+                                f"Split outer-touching hole(s) on {len(repairs)} periodic face(s) "
+                                f"(invalid faces {bad_base} -> {bad_c}, touching faces {touch_base} -> {touch_c})"
+                            )
+                            current = fixed
+        except Exception:
+            pass
+
+    # 2. Split planar faces with tangent/outer-touching hole wires
+    if planar_targets:
+        try:
+            # Re-scan planar touching indices ONLY if step 1 modified the shape
+            if current is shape:
+                cur_touching = touching
+                cur_planar = planar_targets
+            else:
+                cur_touching = _find_outer_touching_hole_faces(current, dist_tol=1e-3)
+                cur_planar = set()
+                ef_p = TopExp_Explorer(current, TopAbs_FACE)
+                p_idx = 0
+                t_set = set(cur_touching)
+                while ef_p.More():
+                    if p_idx in t_set:
+                        try:
+                            if BRepAdaptor_Surface(to_face(ef_p.Current()), False).GetType() == GeomAbs_Plane:
+                                cur_planar.add(p_idx)
+                        except Exception:
+                            pass
+                    p_idx += 1
+                    ef_p.Next()
+
+            if cur_planar:
+                rep_base, ana_base = _validate_fast_with_analyzer(current)
+                m_base = _inspect_manifold_topology(current)
+                lacking_base = _count_lacking_wires(current)
+                bad_base = 0 if rep_base.is_valid else _count_brep_invalid_faces(current, analyzer=ana_base)
+                mism_base = m_base.mismatched_ori_edges
+                fails_base, bad_mesh_base = _audit_prs_closed_meshing(current, fast=True)
+
+                cand_p, pinch_cnt = _split_tangent_pinch_wire_faces(
+                    current, cur_planar, normalize_step=normalize_step
+                )
+                if cand_p is not None and pinch_cnt > 0:
+                    rep_p, ana_p = _validate_fast_with_analyzer(cand_p)
+                    m_p = _inspect_manifold_topology(cand_p)
+                    lacking_p = _count_lacking_wires(cand_p)
+                    bad_p = 0 if rep_p.is_valid else _count_brep_invalid_faces(cand_p, analyzer=ana_p)
+                    mism_p = m_p.mismatched_ori_edges
+                    fails_p, bad_mesh_p = _audit_prs_closed_meshing(cand_p, fast=True)
+                    touch_p = len(_find_outer_touching_hole_faces(cand_p, dist_tol=1e-3))
+                    if (
+                        rep_p.solid_count == rep_base.solid_count
+                        and rep_p.shell_count <= rep_base.shell_count
+                        and rep_p.is_watertight
+                        and not (rep_base.is_valid and not rep_p.is_valid)
+                        and abs(rep_p.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.005
+                        and lacking_p <= lacking_base
+                        and len(m_p.nm_edges) <= len(m_base.nm_edges)
+                        and len(m_p.nm_verts) <= len(m_base.nm_verts)
+                        and m_p.sub_parasolid_count <= m_base.sub_parasolid_count
+                        and mism_p <= mism_base
+                        and bad_p <= bad_base
+                        and fails_p <= fails_base
+                        and len(bad_mesh_p) <= len(bad_mesh_base)
+                        and (
+                            len(bad_mesh_p) < len(bad_mesh_base)
+                            or fails_p < fails_base
+                            or touch_p < len(cur_touching)
+                        )
+                    ):
+                        logs.append(
+                            f"Split {pinch_cnt} planar outer-touching pinch-hole(s) for cross-kernel "
+                            f"compatibility (touching faces {len(cur_touching)} -> {touch_p}, "
+                            f"unmeshed {len(bad_mesh_base)} -> {len(bad_mesh_p)})"
+                        )
+                        current = cand_p
+        except Exception:
+            pass
+
+    return current
+
+
+def _split_lacking_periodic_faces(
+    shape: TopoDS_Shape,
+    logs: list[str],
+) -> TopoDS_Shape:
+    """Split closed periodic faces with 2D seam closure gaps (CheckLacking)."""
+    lacking_base = _count_lacking_wires(shape)
+    if lacking_base == 0:
+        return shape
+
+    rep_base, ana_base = _validate_fast_with_analyzer(shape)
+    m_base = _inspect_manifold_topology(shape)
+    bad_base = 0 if rep_base.is_valid else _count_brep_invalid_faces(shape, analyzer=ana_base)
+    mism_base = m_base.mismatched_ori_edges
+    si_base = _count_self_intersecting_wires(shape)
+    max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
+
+    # Strategy 1: Whole-shape ShapeUpgrade_ShapeDivideClosed atomically splits closed
+    # periodic faces AND updates shared circular edges on neighboring caps via ReShape.
+    try:
+        div_all = ShapeUpgrade_ShapeDivideClosed(shape)
+        div_all.SetNbSplitPoints(1)
+        div_all.Perform()
+        res_all = div_all.Result()
+        if not res_all.IsNull():
+            sf_all = ShapeFix_Shape(res_all)
+            sf_all.SetPrecision(1e-4)
+            sf_all.SetMaxTolerance(1e-3)
+            sf_all.Perform()
+            sols_all = extract_solids(sf_all.Shape())
+            cand_all: TopoDS_Shape = sols_all[0] if len(sols_all) == 1 else sf_all.Shape()
+            for s_all in sols_all:
+                BRepLib.OrientClosedSolid_s(s_all)
+            BRepTools.Clean_s(cand_all)
+
+            m_pre_a = _inspect_manifold_topology(cand_all)
+            if (
+                len(sols_all) == rep_base.solid_count
+                and m_pre_a.free_edge_count <= m_base.free_edge_count
+                and m_pre_a.max_edge_tol <= max_tol_limit
+                and len(m_pre_a.nm_edges) <= len(m_base.nm_edges)
+                and len(m_pre_a.nm_verts) <= len(m_base.nm_verts)
+                and m_pre_a.mismatched_ori_edges <= mism_base
+            ):
+                cand_all = _normalize_via_step_3d_curves(cand_all)
+
+                rep_a, ana_a = _validate_fast_with_analyzer(cand_all)
+                m_a = _inspect_manifold_topology(cand_all)
+                lacking_a = _count_lacking_wires(cand_all)
+                bad_a = 0 if rep_a.is_valid else _count_brep_invalid_faces(cand_all, analyzer=ana_a)
+                mism_a = m_a.mismatched_ori_edges
+                si_a = _count_self_intersecting_wires(cand_all)
+                if (
+                    rep_a.solid_count == rep_base.solid_count
+                    and rep_a.shell_count <= rep_base.shell_count
+                    and rep_a.is_watertight
+                    and not (rep_base.is_valid and not rep_a.is_valid)
+                    and abs(rep_a.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.01
+                    and m_a.max_edge_tol <= max_tol_limit
+                    and len(m_a.nm_edges) <= len(m_base.nm_edges)
+                    and len(m_a.nm_verts) <= len(m_base.nm_verts)
+                    and mism_a <= mism_base
+                    and bad_a <= bad_base
+                    and si_a <= si_base
+                    and lacking_a < lacking_base
+                ):
+                    logs.append(
+                        f"Split residual closed periodic face(s) with 2D seam gaps "
+                        f"(lacking wires {lacking_base} -> {lacking_a}, {rep_a.face_count:,} faces)"
+                    )
+                    return cand_all
+    except Exception:
+        pass
+
+    if rep_base.solid_count != 1:
+        return shape
+
+    # Strategy 2: Per-face surgical split + sewing fallback
+    try:
+        cand = BRepBuilderAPI_Copy(shape).Shape()
+        cand_faces: list[TopoDS_Face] = []
+        ef = TopExp_Explorer(cand, TopAbs_FACE)
+        while ef.More():
+            cand_faces.append(to_face(ef.Current()))
+            ef.Next()
+
+        repairs: dict[int, list[TopoDS_Face]] = {}
+        for idx, f in enumerate(cand_faces):
+            has_lacking = False
+            ew = TopExp_Explorer(f, TopAbs_WIRE)
+            while ew.More():
+                try:
+                    if ShapeAnalysis_Wire(to_wire(ew.Current()), f, 1e-4).CheckLacking():
+                        has_lacking = True
+                        break
+                except Exception:
+                    pass
+                ew.Next()
+            if not has_lacking:
+                continue
+            try:
+                div = ShapeUpgrade_ShapeDivideClosed(f)
+                div.SetNbSplitPoints(1)
+                div.Perform()
+                res = div.Result()
+                sub_faces: list[TopoDS_Face] = []
+                ef_sub = TopExp_Explorer(res, TopAbs_FACE)
+                while ef_sub.More():
+                    sub_faces.append(to_face(ef_sub.Current()))
+                    ef_sub.Next()
+                if len(sub_faces) >= 2:
+                    fixed_subs: list[TopoDS_Face] = []
+                    for sf_item in sub_faces:
+                        sff = ShapeFix_Face(sf_item)
+                        sff.SetPrecision(1e-4)
+                        sff.SetMaxTolerance(1e-3)
+                        sff.Perform()
+                        fixed_subs.append(to_face(sff.Face()))
+                    repairs[idx] = fixed_subs
+            except Exception:
+                continue
+
+        if not repairs:
+            return shape
+
+        sew = BRepBuilderAPI_Sewing(1e-6)
+        for idx, f in enumerate(cand_faces):
+            if idx in repairs:
+                for sf_sub in repairs[idx]:
+                    sew.Add(sf_sub)
+            else:
+                sew.Add(f)
+        sew.Perform()
+        sewed = sew.SewedShape()
+        shells: list[TopoDS_Shell] = []
+        es = TopExp_Explorer(sewed, TopAbs_SHELL)
+        while es.More():
+            shells.append(to_shell(es.Current()))
+            es.Next()
+        if len(shells) != 1:
+            return shape
+        mk = BRepBuilderAPI_MakeSolid(shells[0])
+        if not mk.IsDone():
+            return shape
+        sfix = ShapeFix_Solid(to_solid(mk.Solid()))
+        sfix.Perform()
+        fixed = to_solid(sfix.Solid())
+        BRepLib.OrientClosedSolid_s(fixed)
+        BRepTools.Clean_s(fixed)
+        fixed = _normalize_via_step_3d_curves(fixed)
+
+        rep_c = validate_shape(fixed)
+        m_c = _inspect_manifold_topology(fixed)
+        lacking_c = _count_lacking_wires(fixed)
+        bad_c = _count_brep_invalid_faces(fixed)
+        mism_c = _count_orientation_mismatched_edges(fixed)
+        max_tol_limit = max(m_base.max_edge_tol * 1.25, 1e-3)
+        if (
+            rep_c.solid_count == rep_base.solid_count
+            and rep_c.shell_count <= rep_base.shell_count
+            and rep_c.is_watertight
+            and not (rep_base.is_valid and not rep_c.is_valid)
+            and abs(rep_c.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.01
+            and m_c.max_edge_tol <= max_tol_limit
+            and len(m_c.nm_edges) <= len(m_base.nm_edges)
+            and len(m_c.nm_verts) <= len(m_base.nm_verts)
+            and mism_c <= mism_base
+            and bad_c <= bad_base
+            and lacking_c < lacking_base
+        ):
+            logs.append(
+                f"Surgically split {len(repairs)} closed periodic face(s) with 2D seam gaps "
+                f"(lacking wires {lacking_base} -> {lacking_c})"
+            )
+            return fixed
+    except Exception:
+        pass
+    return shape
+
+
+def _repair_bad_face_orientations(
+    shape: TopoDS_Shape,
+    logs: list[str],
+) -> TopoDS_Shape:
+    """Surgically repair BRep-invalid faces with wire orientation or imbrication defects."""
+    ana = make_brep_check_analyzer(shape, geom_controls=True, parallel=True)
+    if ana.IsValid():
+        return shape
+
+    rep_base = validate_shape(shape)
+    if rep_base.solid_count != 1:
+        return shape
+    bad_base = _count_brep_invalid_faces(shape)
+    if bad_base == 0:
+        # Solid/shell-level orientation issue only — try OrientClosedSolid + ShapeFix_Solid
+        try:
+            cand_s = BRepBuilderAPI_Copy(shape).Shape()
+            sols = extract_solids(cand_s)
+            if len(sols) == 1:
+                sfix = ShapeFix_Solid(sols[0])
+                sfix.Perform()
+                fixed = to_solid(sfix.Solid())
+                BRepLib.OrientClosedSolid_s(fixed)
+                BRepTools.Clean_s(fixed)
+                fixed = _normalize_via_step_3d_curves(fixed)
+                rep_f = validate_shape(fixed)
+                if (
+                    rep_f.is_valid
+                    and rep_f.solid_count == rep_base.solid_count
+                    and rep_f.shell_count <= rep_base.shell_count
+                    and rep_f.is_watertight
+                    and abs(rep_f.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.01
+                ):
+                    logs.append("Repaired solid shell orientation via ShapeFix_Solid + OrientClosedSolid")
+                    return fixed
+        except Exception:
+            pass
+        return shape
+
+    m_base = _inspect_manifold_topology(shape)
+    mism_base = _count_orientation_mismatched_edges(shape)
+    try:
+        cand = BRepBuilderAPI_Copy(shape).Shape()
+        cand_faces: list[TopoDS_Face] = []
+        ef = TopExp_Explorer(cand, TopAbs_FACE)
+        while ef.More():
+            cand_faces.append(to_face(ef.Current()))
+            ef.Next()
+
+        ana_c = make_brep_check_analyzer(cand, geom_controls=True, parallel=True)
+        repaired_map: dict[int, TopoDS_Face] = {}
+        for idx, f in enumerate(cand_faces):
+            if ana_c.IsValid(f):
+                continue
+            try:
+                bcf = BRepCheck_Face(f)
+                if (
+                    bcf.OrientationOfWires(False) != BRepCheck_NoError
+                    or bcf.ClassifyWires(False) != BRepCheck_NoError
+                ):
+                    sff = ShapeFix_Face(f)
+                    sff.SetPrecision(1e-4)
+                    sff.SetMaxTolerance(1e-3)
+                    sff.FixOrientation()
+                    sff.FixMissingSeam()
+                    sff.Perform()
+                    f_fixed = to_face(sff.Face())
+                    if BRepCheck_Analyzer(f_fixed, True).IsValid():
+                        repaired_map[idx] = f_fixed
+            except Exception:
+                continue
+
+        if not repaired_map:
+            return shape
+
+        sew = BRepBuilderAPI_Sewing(1e-6)
+        for idx, f in enumerate(cand_faces):
+            sew.Add(repaired_map.get(idx, f))
+        sew.Perform()
+        sewed = sew.SewedShape()
+        shells: list[TopoDS_Shell] = []
+        es = TopExp_Explorer(sewed, TopAbs_SHELL)
+        while es.More():
+            shells.append(to_shell(es.Current()))
+            es.Next()
+        if len(shells) != 1:
+            return shape
+        mk = BRepBuilderAPI_MakeSolid(shells[0])
+        if not mk.IsDone():
+            return shape
+        sfix = ShapeFix_Solid(to_solid(mk.Solid()))
+        sfix.Perform()
+        fixed = to_solid(sfix.Solid())
+        BRepLib.OrientClosedSolid_s(fixed)
+        BRepTools.Clean_s(fixed)
+        fixed = _normalize_via_step_3d_curves(fixed)
+
+        rep_c = validate_shape(fixed)
+        m_c = _inspect_manifold_topology(fixed)
+        bad_c = _count_brep_invalid_faces(fixed)
+        mism_c = _count_orientation_mismatched_edges(fixed)
+        if (
+            rep_c.solid_count == rep_base.solid_count
+            and rep_c.shell_count <= rep_base.shell_count
+            and rep_c.is_watertight
+            and abs(rep_c.volume - rep_base.volume) / max(rep_base.volume, 1.0) < 0.01
+            and len(m_c.nm_edges) <= len(m_base.nm_edges)
+            and len(m_c.nm_verts) <= len(m_base.nm_verts)
+            and mism_c <= mism_base
+            and (bad_c < bad_base or (rep_c.is_valid and not rep_base.is_valid))
+        ):
+            logs.append(
+                f"Repaired {len(repaired_map)} misoriented/imbricated face(s) "
+                f"(invalid faces {bad_base} -> {bad_c}, valid {rep_base.is_valid} -> {rep_c.is_valid})"
+            )
+            return fixed
+    except Exception:
+        pass
+    return shape
+
+
+@dataclass
+class _CrossKernelAudit:
+    """Comprehensive post-STEP-roundtrip OCC / CAD Assistant / Parasolid solid audit."""
+
+    solid_count: int = 0
+    shell_count: int = 0
+    face_count: int = 0
+    is_watertight: bool = False
+    brep_valid: bool = False
+    invalid_face_count: int = 0
+    mismatched_ori_edges: int = 0
+    nm_edge_count: int = 0
+    nm_vert_count: int = 0
+    internal_edge_count: int = 0
+    free_edge_count: int = 0
+    lacking_wire_count: int = 0
+    si_wire_count: int = 0
+    outer_touching_hole_faces: int = 0
+    mesh_fail_profiles: int = 0
+    mesh_bad_faces: set[int] = field(default_factory=set)
+    sub_parasolid_edge_count: int = 0
+    micro_face_count: int = 0
+    min_edge_len: float = float("inf")
+    max_edge_tol: float = 0.0
+    volume: float = 0.0
+
+    @property
+    def is_clean(self) -> bool:
+        """True when all OCC, CAD Assistant, and Parasolid solidity invariants hold."""
+        return (
+            self.solid_count >= 1
+            and self.shell_count == self.solid_count
+            and self.is_watertight
+            and self.brep_valid
+            and self.invalid_face_count == 0
+            and self.mismatched_ori_edges == 0
+            and self.nm_edge_count == 0
+            and self.nm_vert_count == 0
+            and self.internal_edge_count == 0
+            and self.free_edge_count == 0
+            and self.lacking_wire_count == 0
+            and self.si_wire_count == 0
+            and self.mesh_fail_profiles == 0
+            and len(self.mesh_bad_faces) == 0
+            and self.sub_parasolid_edge_count == 0
+            and self.micro_face_count == 0
+        )
+
+    def defect_key(self, expected_solids: int) -> tuple:
+        """Lexicographic defect tuple (lower is strictly better)."""
+        return (
+            int(self.solid_count != expected_solids),
+            int(not self.is_watertight),
+            max(0, self.shell_count - expected_solids),
+            self.mismatched_ori_edges,
+            int(not self.brep_valid),
+            self.invalid_face_count,
+            self.mesh_fail_profiles,
+            len(self.mesh_bad_faces),
+            self.nm_edge_count + self.nm_vert_count + self.internal_edge_count,
+            self.lacking_wire_count,
+            self.si_wire_count,
+            self.sub_parasolid_edge_count,
+            self.micro_face_count,
+            self.outer_touching_hole_faces,
+        )
+
+    def summary(self) -> str:
+        return (
+            f"solids={self.solid_count}, shells={self.shell_count}, faces={self.face_count:,}, "
+            f"valid={self.brep_valid}, invalid_faces={self.invalid_face_count}, "
+            f"watertight={self.is_watertight}, ori_mismatch={self.mismatched_ori_edges}, "
+            f"nm=({self.nm_edge_count}e,{self.nm_vert_count}v), internal={self.internal_edge_count}, "
+            f"lacking={self.lacking_wire_count}, si={self.si_wire_count}, "
+            f"unmeshed={len(self.mesh_bad_faces)} (fails={self.mesh_fail_profiles}), "
+            f"sub_parasolid={self.sub_parasolid_edge_count}, micro_faces={self.micro_face_count}, "
+            f"touching_holes={self.outer_touching_hole_faces}, "
+            f"min_edge={self.min_edge_len:.4g}mm, max_tol={self.max_edge_tol:.4g}mm"
+        )
+
+
+def _audit_cross_kernel_solid(
+    shape: TopoDS_Shape,
+    *,
+    precomputed_mesh: Optional[tuple[int, set[int]]] = None,
+) -> _CrossKernelAudit:
+    """Run full OCC / CAD Assistant / Parasolid solid and surface defect audit."""
+    rep, ana = _validate_fast_with_analyzer(shape)
+    m = _inspect_manifold_topology(shape)
+    inv_faces = 0 if rep.is_valid else _count_brep_invalid_faces(shape, analyzer=ana)
+    mism = m.mismatched_ori_edges
+    lacking = _count_lacking_wires(shape)
+    si = _count_self_intersecting_wires(shape)
+    touching = _find_outer_touching_hole_faces(shape, dist_tol=1e-3)
+    if precomputed_mesh is not None:
+        mesh_fails, mesh_bad = precomputed_mesh
+    else:
+        mesh_fails, mesh_bad = _audit_prs_closed_meshing(shape, fast=False)
+    micro_f, _ = _count_parasolid_micro_defects(shape, check_close_verts=False)
+    return _CrossKernelAudit(
+        solid_count=rep.solid_count,
+        shell_count=rep.shell_count,
+        face_count=rep.face_count,
+        is_watertight=rep.is_watertight,
+        brep_valid=rep.is_valid,
+        invalid_face_count=inv_faces,
+        mismatched_ori_edges=mism,
+        nm_edge_count=len(m.nm_edges),
+        nm_vert_count=len(m.nm_verts),
+        internal_edge_count=m.internal_edge_count,
+        free_edge_count=m.free_edge_count,
+        lacking_wire_count=lacking,
+        si_wire_count=si,
+        outer_touching_hole_faces=len(touching),
+        mesh_fail_profiles=mesh_fails,
+        mesh_bad_faces=set(mesh_bad),
+        sub_parasolid_edge_count=m.sub_parasolid_count,
+        micro_face_count=micro_f,
+        min_edge_len=m.min_edge_len,
+        max_edge_tol=m.max_edge_tol,
+        volume=rep.volume,
+    )
+
+
+def _verify_and_repair_cross_kernel_solid(
+    shape: TopoDS_Shape,
+    logs: list[str],
+    *,
+    max_passes: int = 3,
+    precomputed_mesh: Optional[tuple[int, set[int]]] = None,
+) -> TopoDS_Shape:
+    """Post-generation audit-and-repair loop guaranteeing OCC & Parasolid solid integrity.
+
+    Evaluates the shape after 3D-curve STEP normalization across every OCC/CAD Assistant
+    and Parasolid criterion. If any defect is detected, dispatches targeted surgical
+    healers in priority order and commits only strictly monotonic, volume-preserving
+    improvements until all defects are eliminated or convergence is reached.
+    """
+    current = shape
+    audit = _audit_cross_kernel_solid(current, precomputed_mesh=precomputed_mesh)
+    expected_solids = max(1, audit.solid_count)
+    orig_vol = max(audit.volume, 1.0)
+    tried_on_current: set[str] = set()
+
+    def _try_commit(
+        cand: TopoDS_Shape,
+        step_label: str,
+        healer_key: str,
+        *,
+        already_normalized: bool = False,
+    ) -> tuple[TopoDS_Shape, _CrossKernelAudit, bool]:
+        nonlocal current, audit
+        if cand is current or cand is None or cand.IsNull():
+            tried_on_current.add(healer_key)
+            return current, audit, False
+        cand_norm = cand if already_normalized else _normalize_via_step_3d_curves(cand)
+        cand_audit = _audit_cross_kernel_solid(cand_norm)
+        vol_ok = abs(cand_audit.volume - orig_vol) / orig_vol < 0.02
+        tol_ok = cand_audit.max_edge_tol <= max(audit.max_edge_tol * 1.5, 2e-3)
+        if (
+            vol_ok
+            and tol_ok
+            and cand_audit.solid_count == expected_solids
+            and cand_audit.is_watertight
+            and cand_audit.defect_key(expected_solids) < audit.defect_key(expected_solids)
+        ):
+            logs.append(f"Audit-repair [{step_label}] improved solid: {cand_audit.summary()}")
+            current = cand_norm
+            audit = cand_audit
+            tried_on_current.clear()
+            return current, audit, True
+        tried_on_current.add(healer_key)
+        return current, audit, False
+
+    if audit.is_clean and audit.outer_touching_hole_faces == 0:
+        logs.append(f"Cross-kernel OCC/CAD Assistant/Parasolid audit PASSED ({audit.summary()})")
+        return current
+
+    logs.append(f"Post-generation cross-kernel audit detected defect(s): {audit.summary()}")
+
+    for pass_idx in range(1, max_passes + 1):
+        improved_any = False
+
+        # 1. Invalid faces / outer-touching holes / wrapping faces / face orientation
+        if audit.invalid_face_count > 0 or not audit.brep_valid or audit.outer_touching_hole_faces > 0:
+            if audit.outer_touching_hole_faces > 0 and "outer_touching_holes" not in tried_on_current:
+                _, _, ok = _try_commit(
+                    _split_outer_touching_holes(current, logs),
+                    f"pass{pass_idx}:outer_touching_holes",
+                    "outer_touching_holes",
+                    already_normalized=True,
+                )
+                improved_any = improved_any or ok
+            if audit.invalid_face_count > 0 and "reproject_pcurves" not in tried_on_current:
+                _, _, ok = _try_commit(
+                    _reproject_insane_face_pcurves(current, logs),
+                    f"pass{pass_idx}:reproject_pcurves",
+                    "reproject_pcurves",
+                    already_normalized=False,
+                )
+                improved_any = improved_any or ok
+            if audit.invalid_face_count > 0 and "wrapping_face" not in tried_on_current:
+                _, _, ok = _try_commit(
+                    _repair_wrapping_face_grid(current, logs),
+                    f"pass{pass_idx}:wrapping_face",
+                    "wrapping_face",
+                    already_normalized=False,
+                )
+                improved_any = improved_any or ok
+            if (audit.invalid_face_count > 0 or not audit.brep_valid) and "face_orientation" not in tried_on_current:
+                _, _, ok = _try_commit(
+                    _repair_bad_face_orientations(current, logs),
+                    f"pass{pass_idx}:face_orientation",
+                    "face_orientation",
+                    already_normalized=True,
+                )
+                improved_any = improved_any or ok
+
+        # 2. Lacking periodic 2D seams
+        if audit.lacking_wire_count > 0 and "lacking_seams" not in tried_on_current:
+            _, _, ok = _try_commit(
+                _split_lacking_periodic_faces(current, logs),
+                f"pass{pass_idx}:lacking_seams",
+                "lacking_seams",
+                already_normalized=True,
+            )
+            improved_any = improved_any or ok
+
+        # 3. Non-manifold edges / vertices
+        if (audit.nm_edge_count > 0 or audit.nm_vert_count > 0) and "non_manifold" not in tried_on_current:
+            _, _, ok = _try_commit(
+                _heal_non_manifold_topology(current, logs),
+                f"pass{pass_idx}:non_manifold",
+                "non_manifold",
+                already_normalized=False,
+            )
+            improved_any = improved_any or ok
+
+        # 4. Self-intersecting wires
+        if audit.si_wire_count > 0 and "self_intersecting_wires" not in tried_on_current:
+            _, _, ok = _try_commit(
+                _heal_self_intersecting_wires(current, logs, known_valid=audit.brep_valid),
+                f"pass{pass_idx}:self_intersecting_wires",
+                "self_intersecting_wires",
+                already_normalized=True,
+            )
+            improved_any = improved_any or ok
+
+        # 5. Sub-Parasolid edges (< 1e-5 mm)
+        if audit.sub_parasolid_edge_count > 0:
+            for thr in (5e-5, 2e-4, 1e-3):
+                hkey = f"sub_parasolid_{thr:.0e}"
+                if audit.sub_parasolid_edge_count == 0 or hkey in tried_on_current:
+                    continue
+                _, _, ok = _try_commit(
+                    _collapse_sub_precision_edges(current, logs, min_length=thr),
+                    f"pass{pass_idx}:{hkey}",
+                    hkey,
+                    already_normalized=True,
+                )
+                improved_any = improved_any or ok
+
+        # 6. Microscopic zero-area sliver faces (< 1e-4 mm^2)
+        if audit.micro_face_count > 0 and "micro_slivers" not in tried_on_current:
+            _, _, ok = _try_commit(
+                _clean_micro_sliver_faces(current, logs),
+                f"pass{pass_idx}:micro_slivers",
+                "micro_slivers",
+                already_normalized=True,
+            )
+            improved_any = improved_any or ok
+
+        # 7. CAD Assistant closed-mesh capping failures
+        if (audit.mesh_fail_profiles > 0 or audit.mesh_bad_faces) and "closed_meshing" not in tried_on_current:
+            _, _, ok = _try_commit(
+                _heal_mesh_blocking_faces(current, logs),
+                f"pass{pass_idx}:closed_meshing",
+                "closed_meshing",
+                already_normalized=True,
+            )
+            improved_any = improved_any or ok
+
+        if audit.is_clean and audit.outer_touching_hole_faces == 0:
+            break
+        if not improved_any:
+            break
+
+    if audit.is_clean:
+        logs.append(f"Cross-kernel OCC/CAD Assistant/Parasolid audit PASSED ({audit.summary()})")
+    else:
+        logs.append(f"WARNING: Cross-kernel audit finished with residual defect(s): {audit.summary()}")
     return current

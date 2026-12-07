@@ -630,33 +630,20 @@ nesting; a physically impossible loss of material is still rejected.
 If the fuse leaves more than one solid, nearby islands are connected with **hidden internal
 pins** rather than deleted. With the main body $M$ (largest volume) and island $I$:
 
-**Step 1 — Containment check.** Skip if $I$ lies strictly inside $M$ (`_is_solid_inside`): bounding boxes are nested, the centroid classifies `TopAbs_IN`, **and** X/Y/Z extreme vertices plus up to 64 uniformly sampled boundary vertices of $I$ all classify `TopAbs_IN`/`TopAbs_ON`. If any sampled vertex is `TopAbs_OUT` (for example, an `XT60` power connector protruding from an internal carrier PCB into an open bay), the island is treated as exterior and preserved.
+**Step 1 — Pre-filtering & containment check.** Before meshing, inverted negative-volume void-pocket artifacts (`_shape_volume(I) < debris_vol_tol`) and sub-`1e-4 mm` degenerate slivers are filtered out. Any remaining island $I$ strictly inside $M$ (`_is_solid_inside`, reusing a cached `BRepClass3d_SolidClassifier` on $M$) is skipped: bounding boxes are nested, the centroid classifies `TopAbs_IN`, **and** X/Y/Z extreme vertices plus up to 64 uniformly sampled boundary vertices of $I$ all classify `TopAbs_IN`/`TopAbs_ON`. If any sampled vertex is `TopAbs_OUT` (for example, an `XT60` power connector protruding from an internal carrier PCB into an open bay), the island is treated as exterior and preserved.
 
-**Step 2 — Closest surface pair.** Compute the closest vertex pair between tessellated
-surfaces (main body and islands batch-meshed together at 0.25 mm via
-`mesh_shapes_in_parallel_buckets`, queried in parallel via `cKDTree.query(..., workers=-1)`):
+**Step 2 — Clean-mesh closest surface pair & occlusion ranking.** Prior to re-meshing, `BRepTools.Clean_s` clears stale mixed-deflection triangulations (preventing OCCT 8's $O(10^2\text{ s})$ adaptive re-meshing blowup on newly fused solids), and `mesh_shapes_in_parallel_buckets` meshes at `0.25 mm`. Nearest vertex pairs are queried via `cKDTree.query(..., workers=-1)`, supplemented by inward surface-normal rays. Candidate bridges are ranked by lowest 26-direction sky visibility (`sky_frac`) so pins stay hidden behind occluded mounting faces rather than crossing exterior cutouts:
 
 ```math
 d_{\min}=\min_{a\in I,\; b\in M}\left\|a-b\right\|,\qquad
 (a^{\ast},b^{\ast})=\arg\min .
 ```
 
-**Step 3 — Gap threshold.** If $d_{\min} > g_{\max}$ (`max_island_gap_mm`, default 3 mm),
-leave the island untouched (it will be excluded by `keep_largest_only` or remain a separate
-body if that option is disabled).
+**Step 3 — Gap threshold & wave deferral.** If $d_{\min} > g_{\max}$ (`max_island_gap_mm`, default 3 mm), leave the island for a later wave (or exclude via `keep_largest_only`). To avoid long pins grazing adjacent sub-assemblies, any smaller island whose bounding box lies within $g_{\max}$ of a larger island already queued in the current wave (`wave_bboxes`) is deferred to the next wave so it bridges directly onto that sub-assembly once merged.
 
-**Step 4 — Analytic pin bridge.** Otherwise build a pin along
-$\hat{\mathbf{u}}=(b^{\ast}-a^{\ast})/d_{\min}$ starting at $a^{\ast}-\hat{\mathbf{u}}p$
-with length $d_{\min}+2p$ so it penetrates both bodies:
+**Step 4 — Analytic pin bridge & pre-validated `(island + pin)` combo.** For each ranked candidate, cheap `cl_isl` rim checks run before expensive `cl_main` checks, and the cylinder pin (radius schedule `0.18–0.60 mm`) is pre-fused with its tiny island $I$ first (`~0.02 s`) so defective pins are rejected before touching $M$.
 
-```math
-r = \mathrm{clamp}\!\left(0.28\min\!\left(\dim(I)\right),\;0.3,\;1.5\right),
-\qquad
-p = \mathrm{clamp}\!\left(0.35\min\!\left(\dim(I)\right),\;0.5,\;1.5\right).
-```
-
-**Step 5 — Guarded fuse and void purge.** Fuse `main + pin` and then `+ island`, each under
-the pair guard, and require a single resulting solid; purge voids afterwards.
+**Step 5 — Multi-wave batched fuse, baseline-aware fallback, and void purge.** Up to 8 waves execute per call. Each wave fuses all pre-validated `(island + pin)` combos into $M$ in **one parallel `BRepAlgoAPI_Fuse` call** under volume, validity, and `base_int_wave` internal-edge guards. Only if the batch fuse fails does it fall back sequentially using the pre-fused `(island + pin)` combos and `_fuse_two_safe(..., base_int_hint=...)`; voids are purged afterwards.
 
 Pins are short, thin, and lie in the internal clearance between near-touching parts, so
 they are invisible in exterior views and on section cuts outside the joint region.
@@ -666,21 +653,23 @@ they are invisible in exterior views and on section cuts outside the joint regio
 `ShapeUpgrade_UnifySameDomain(shape, unifyEdges=True, unifyFaces=True,
 concatBSplines=False)` merges coplanar/co-cylindrical faces and their shared edges
 (typically collapsing Boolean fragmentation into the original modelling faces). To prevent
-multi-patch doubly-curved surfaces (`GeomAbs_Sphere` such as bearing balls and
-`GeomAbs_Torus` such as bearing race grooves) from collapsing into 360°-periodic closed
-surfaces whose poles/seams invert into broken open surfaces upon 3D-curve-only STEP
-export, all boundary edges of sphere and torus faces are registered via `KeepShape`.
-Because unification can still, in pathological cases, re-open seams, the result is
-accepted only if
+multi-patch doubly-curved or periodic surfaces (`GeomAbs_Sphere`, `GeomAbs_Torus`, and
+`GeomAbs_Cone`) from collapsing into closed 360° surfaces whose poles/seams invert or
+re-introduce outer-touching pinch holes upon 3D-curve-only STEP export, all boundary
+edges of sphere, torus, and cone faces are registered via `KeepShape`.
+Because unification can still, in pathological cases, re-open seams or introduce
+sub-Parasolid micro-edges, the result is accepted only if
 
 ```math
 \text{solids}'=\text{solids},\qquad
 \text{shells}'\le\text{shells},\qquad
 \text{watertight}'=\text{true},\qquad
 \frac{|V'-V|}{V}<0.01,\qquad
-\frac{|A'-A|}{A}<0.02 .
+\frac{|A'-A|}{A}<0.02 ,
 ```
 
+and non-manifold edges/vertices, same-orientation edge mismatches (`mismatched_ori_edges`),
+sub-Parasolid edge counts, and outer-touching hole face counts do not regress.
 Otherwise the pre-unification shape is kept.
 
 ---
@@ -697,9 +686,9 @@ Each defect class is treated explicitly under strict volume, validity, and toler
 ### 5.1 Strict 2-manifold healing, cone-apex truncation, and Parasolid precision
 
 1. **Boolean internal-slit & sub-precision guard (`_batch_fuse_safe`, `_fuse_two_safe`).**
-   After exact $\text{fuzzy}=0$ fusion succeeds, an $O(N)$ outer-shell audit inspects `TopAbs_INTERNAL` edges and sub-Parasolid edges ($L < 10^{-5}\text{ mm}$). Only when such defects appear (typically from nanometer-scale NURBS-to-cylinder tangency overlaps or mating noise) does the fuse retry at ultra-tight $\text{fuzzy} = 5\times 10^{-5}\text{ mm}$ or $10^{-4}\text{ mm}$, upgrading only if `BRepCheck` validity is preserved and the defect tuple strictly decreases.
+   After exact $\text{fuzzy}=0$ fusion succeeds, an $O(N)$ outer-shell audit inspects `TopAbs_INTERNAL` edges and sub-Parasolid edges ($L < 10^{-5}\text{ mm}$) across meaningful solids ($\ge \text{debris\_vol\_tol}$), comparing against the pre-existing input internal-edge baseline (`base_int`). Only when new internal slits appear ($\text{internal} > \text{base\_int}$) or sub-Parasolid edges exist does the fuse retry at ultra-tight $\text{fuzzy} = 5\times 10^{-5}\text{ mm}$ or $10^{-4}\text{ mm}$, upgrading only if `BRepCheck` validity is preserved and the defect tuple strictly decreases, and stopping immediately once `internal <= base_int` and `sub_parasolid == 0`.
 2. **Non-manifold edge & vertex healing (`_heal_non_manifold_topology`).**
-   Before periodic splitting, an $O(N)$ topology pass locates every non-degenerated edge with $>2$ incident faces and every pinched vertex whose incident faces partition into $>1$ edge-connected fan. Straight `GeomAbs_Line` non-manifold edges are bridged with radial-aligned 6-plane rectangular weld bars (eliminating curved sphere-cylinder tangency tolerance bloat), while curved non-manifold edges use microscopic analytic pipes/spheres and pinched vertices use local-frame weld blocks. When $>6$ entities exist, a fast relaxed batch weld runs before any per-entity fallback, followed by void-shell purging and outward orientation. Volume change is negligible ($<0.01\%$) while the boundary becomes strictly 2-manifold.
+   Before periodic splitting, an $O(N)$ topology pass (`_inspect_manifold_topology`, which also computes `mismatched_ori_edges` and uses straight-line chord distance $\left\|p_1-p_2\right\| \le L_{\text{arc}}$ as an exact lower bound so closed periodic edges with chord $0$ are still integrated while long edges skip `BRepGProp`) locates every non-degenerated edge with $>2$ incident faces and every pinched vertex whose incident faces partition into $>1$ edge-connected fan. Straight `GeomAbs_Line` non-manifold edges are bridged with radial-aligned 6-plane rectangular weld bars (eliminating curved sphere-cylinder tangency tolerance bloat), while curved non-manifold edges use microscopic analytic pipes/spheres and pinched vertices use local-frame weld blocks. Edge-only batches skip redundant vertex-mode repeats, and candidate evaluation rejects invalid topology before `validate_shape` and avoids re-fusing identical beads. Volume change is negligible ($<0.01\%$) while the boundary becomes strictly 2-manifold.
 3. **Singular cone-apex truncation (`_truncate_degenerate_cone_apexes`).**
    Center drill tips and countersink apexes end at zero-radius degenerate cone vertices (`GeomAbs_Cone` with `BRep_Tool.Degenerated_s`), which can cause planar section cuts passing through the cone axis in SolidWorks/Parasolid to fail. Each singular cone tip is trimmed cleanly by cutting a tiny frustum cap (typically $\approx 0.15\text{ mm}$ apex height) into a flat planar cap while preserving solid validity and sectionability across `X=0`/`Y=0`.
 4. **Sub-Parasolid edge collapse & 3D wire self-intersection / cusp healing.**
@@ -742,37 +731,48 @@ stale in-memory pcurves cannot mask portability problems.
 ### 5.4 Mesh-blocking slivers, tangent pinch-wires, and clipping capping
 
 OCCT's shaded-solid exploration classifies a solid as *Opened* if even one face yields a
-NULL triangulation at the viewer's deflection. Before returning, `_clean_micro_sliver_faces`
-proactively collapses zero-area/sub-$10^{-4}\text{ mm}^2$ degenerate slivers (`ShapeFix_FixSmallFace`
-at `2.5e-3`–`5e-3 mm` under strict validity/tolerance guards), and `_split_thin_two_edge_lenses`
-proactively subdivides long curved edges (`n=4`) on ultra-thin 2–4 edge high-aspect curved
-crescents ($A / L_{\max} < 0.06\text{ mm}$, aspect $> 80$).
+NULL triangulation at the viewer's deflection. Before meshing audit, `_clean_micro_sliver_faces`
+proactively removes zero-area/sub-$10^{-4}\text{ mm}^2$ degenerate slivers using surgical
+1-ring local patch `ShapeFix_FixSmallFace` + `BRepBuilderAPI_Sewing` (leaving valid thin
+fillets elsewhere untouched, with whole-shape `FixSmallFace` and `BRepAlgoAPI_Defeaturing`
+fallbacks), `_split_outer_touching_holes` splits both periodic outer-touching holes (exact
+`UIso` meridian cuts via `BOPAlgo_Splitter`) and planar outer-touching holes (detected via
+3D outer-edge `Bnd_Box`-culled `_find_outer_touching_hole_faces`), `_split_lacking_periodic_faces`
+resolves any residual `CheckLacking` 2D seams, and `_split_thin_two_edge_lenses` proactively
+subdivides long curved edges (`n=4`) on ultra-thin 2–4 edge high-aspect curved crescents
+($A / L_{\max} < 0.06\text{ mm}$, aspect $> 80$).
 
-Next, `_audit_prs_closed_meshing` reproduces CAD Assistant's deflection profiles:
+Next, `_audit_prs_closed_meshing` reproduces CAD Assistant 1.6's deflection profiles —
+including its exact default meshing parameters (`Deflection=0.001, Relative=True, Angle=20°,
+MinSize=0.1 mm, InternalVerticesMode=True, ControlSurfaceDeflection=True`):
 
 ```math
-(\text{relative},\ \text{angular}) \in \{(0.001,0.50),\ (0.001,0.35)\},
+(\text{relative},\ \text{angular}) \in \{(0.001,0.50),\ (0.001,0.35),\ (0.001,20^\circ,\ \text{MinSize}=0.1)\},
 \qquad
 (\text{absolute},\ \text{angular}) \in \{(0.001,\ldots,0.004)\,L_{\max},\ 0.35\}.
 ```
 
 If zero faces fail across all profiles, the shape is returned untouched so real thin
-features are never collapsed or tolerance-bloated. Otherwise, staged repairs run in order,
+features are never collapsed or tolerance-bloated. Otherwise, staged repairs run in order
+(starting with exact 0.0 mm pinch-wire splitting before any tolerance-based sliver collapse),
 each guarded by validity, watertightness, void-shell, volume, non-manifold, and
 edge-tolerance checks:
 
-**Step A — Progressive tight sliver collapse.** `ShapeFix_FixSmallFace` escalates gently
-over $(10^{-3},\, 5\times 10^{-3},\, 1.5\times 10^{-2})\text{ mm}$ and is accepted only
-when unmeshed faces strictly decrease and maximum edge tolerance stays within
-$\max(1.25\,\tau_{\max},\, 10^{-3}\text{ mm})$.
+**Step A — Tangent hole & single-wire narrow-waist pinch splitting (0.0 mm error).** Planar
+failing faces often have either an inner hole wire tangent to the outer boundary
+($\mathrm{dist} < 10^{-2}\text{ mm}$) or a single outer wire whose opposite arcs pinch within
+$5$–$250\,\mu\text{m}$, causing `BRepMesh_IncrementalMesh` to reject the face with
+`IMeshData_SelfIntersectingWire`. `_split_tangent_pinch_wire_faces` merges coincident
+pinch vertices, cuts across the local pinch direction (rotating $\pm 15^\circ, \pm 30^\circ$
+when needed to avoid grazing existing face vertices within $5\times 10^{-5}\text{ mm}$ and
+creating sub-Parasolid micro-edges) or closest non-adjacent narrow waist with
+`BRepAlgoAPI_Section` + `BRepFeat_SplitShape` (including per-hole sequential fallback),
+and iterates up to 3 passes.
 
-**Step B — Tangent hole & single-wire narrow-waist pinch splitting.** Planar failing faces
-often have either an inner hole wire tangent to the outer boundary ($\mathrm{dist} < 10^{-2}\text{ mm}$)
-or a single outer wire whose opposite arcs pinch within $5$–$250\,\mu\text{m}$, causing
-`BRepMesh_IncrementalMesh` to reject the face with `IMeshData_SelfIntersectingWire`.
-`_split_tangent_pinch_wire_faces` merges any coincident vertices at the pinch, cuts across
-the local pinch direction or closest non-adjacent narrow waist with `BRepAlgoAPI_Section` +
-`BRepFeat_SplitShape` (**0.0 mm** geometric error), and iterates up to 3 passes.
+**Step B — Progressive tight sliver collapse.** Only if exact pinch splitting leaves failing
+faces, `ShapeFix_FixSmallFace` escalates gently over $(10^{-3},\, 5\times 10^{-3},\, 1.5\times 10^{-2})\text{ mm}$
+(with pre-STEP fast rejection) and is accepted only when unmeshed faces strictly decrease
+and maximum edge tolerance stays within $\max(1.25\,\tau_{\max},\, 10^{-3}\text{ mm})$.
 
 **Step C — Exact `Defeaturing` of residual tiny slivers.** If any unmeshed microscopic
 sliver face ($A < 0.05\text{ mm}^2$) still persists (for example a sub-$0.1\,\mu\text{m}$-wide
@@ -790,9 +790,23 @@ and creates acute pinch tips), each curved edge is subdivided with target chord
 $\max(\sqrt{0.5\,R\,w},\, 0.2\text{ mm})$ ($n\in[4,24]$) followed by up to 2 pinch-waist
 splits until all CAD Assistant deflection profiles report 0 unmeshed faces.
 
-### 5.5 Final validation
+### 5.5 Cross-kernel post-generation audit-repair loop and final validation
 
-`validate_shape` reports exact B-Rep metrics:
+At the end of `_sanitize_for_step_compat` (and after Stage 8 void-shell purge if it mutates
+the shape), `_verify_and_repair_cross_kernel_solid` runs an iterative generate-audit-repair
+loop (`_audit_cross_kernel_solid`) across all OCC 8.0 / 7.x, CAD Assistant 1.6, and
+Parasolid invariants (`brep_valid`, `invalid_face_count`, `mismatched_ori_edges`,
+`nm_edge_count`, `nm_vert_count`, `internal_edge_count`, `lacking_wire_count`,
+`si_wire_count`, `mesh_fail_profiles`, `mesh_bad_faces`, `sub_parasolid_edge_count`,
+`micro_face_count`, and `outer_touching_hole_faces`). If any defect remains, targeted
+surgical healers (`_split_outer_touching_holes`, `_reproject_insane_face_pcurves`,
+`_repair_wrapping_face_grid`, `_repair_bad_face_orientations`, `_split_lacking_periodic_faces`,
+`_heal_non_manifold_topology`, `_heal_self_intersecting_wires`, `_collapse_sub_precision_edges`,
+`_clean_micro_sliver_faces`, `_heal_mesh_blocking_faces`) are dispatched in priority order
+and committed only when `defect_key` strictly decreases (tracking already-normalized outputs
+and skipping unchanged failing healers).
+
+Finally, `validate_shape` (backed by `validate_shape_with_analyzer`) reports exact B-Rep metrics:
 
 - `BRepCheck_Analyzer(..., parallel=True)` multi-threaded topological/geometric validity,
 - solid/shell counts (`TopExp_Explorer`),

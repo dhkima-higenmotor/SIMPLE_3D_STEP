@@ -894,6 +894,224 @@ def test_narrow_waist_planar_face_meshes_cleanly_after_sanitize(tmp_path: Path):
     assert fails == 0 and not bad
 
 
+def test_cross_kernel_audit_and_repair_multi_tangent_holes_and_closed_cone(tmp_path: Path) -> None:
+    """A solid combining a 3-hole tangent-pinch plate and a full-revolution cone must pass full cross-kernel audit."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone
+    from OCP.gp import gp_Ax2, gp_Dir
 
+    from simple_3d_step.core.solidifier import _audit_cross_kernel_solid
+
+    # Outer cylinder R=35, H=10 with 3 R=8 holes internally tangent at 120 deg intervals (models Face #7453)
+    plate = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0, 0, 1)), 35.0, 10.0).Solid()
+    cur: TopoDS_Shape = plate
+    for deg in (0.0, 120.0, 240.0):
+        rad = math.radians(deg)
+        cx, cy = 27.0 * math.cos(rad), 27.0 * math.sin(rad)
+        hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(cx, cy, -1.0), gp_Dir(0, 0, 1)), 8.0, 12.0).Solid()
+        cur = BRepAlgoAPI_Cut(cur, hole).Shape()
+    # Add a central hole + full-revolution countersunk cone
+    center_hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, -1.0), gp_Dir(0, 0, 1)), 10.0, 12.0).Solid()
+    cur = BRepAlgoAPI_Cut(cur, center_hole).Shape()
+    cone_boss = BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(0.0, 0.0, 10.0), gp_Dir(0, 0, 1)), 14.0, 11.0, 3.0).Solid()
+    cur = BRepAlgoAPI_Fuse(cur, cone_boss).Shape()
+    solid = _extract_solids(cur)[0]
+
+    logs: list[str] = []
+    sanitized = _sanitize_for_step_compat(solid, logs)
+    out_step = save_shape_to_step(sanitized, tmp_path / "multi_tangent_cone.step")
+    reloaded = load_step_assembly(out_step).parts[0].shape
+
+    audit = _audit_cross_kernel_solid(reloaded)
+    assert audit.solid_count == 1
+    assert audit.shell_count == 1
+    assert audit.is_watertight is True
+    assert audit.brep_valid is True
+    assert audit.invalid_face_count == 0
+    assert audit.mismatched_ori_edges == 0
+    assert audit.nm_edge_count == 0
+    assert audit.nm_vert_count == 0
+    assert audit.lacking_wire_count == 0
+    assert audit.si_wire_count == 0
+    assert audit.mesh_fail_profiles == 0
+    assert not audit.mesh_bad_faces
+    assert audit.sub_parasolid_edge_count == 0
+    assert audit.micro_face_count == 0
+    assert audit.outer_touching_hole_faces == 0
+    assert audit.is_clean is True
+
+
+def test_count_orientation_mismatched_edges_detects_inverted_face() -> None:
+    """_count_orientation_mismatched_edges must return 0 on a valid solid and >0 if a face is flipped."""
+    from OCP.BRep import BRep_Builder
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopoDS import TopoDS_Compound
+
+    from simple_3d_step.core.solidifier import _count_orientation_mismatched_edges
+
+    box = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).Solid()
+    assert _count_orientation_mismatched_edges(box) == 0
+
+    # Build a shell-like compound with one face deliberately inverted -> 4 edges get identical orientation
+    builder = BRep_Builder()
+    comp = TopoDS_Compound()
+    builder.MakeCompound(comp)
+    exp = TopExp_Explorer(box, TopAbs_FACE)
+    idx = 0
+    while exp.More():
+        f = exp.Current()
+        builder.Add(comp, f.Reversed() if idx == 0 else f)
+        idx += 1
+        exp.Next()
+    assert _count_orientation_mismatched_edges(comp) == 4
+
+
+def test_periodic_face_outer_touching_hole_split_survives_step_roundtrip(tmp_path: Path) -> None:
+    """A conical face with an inner hole touching the outer V-rim splits cleanly and survives 3D-curve STEP export."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone
+    from OCP.gp import gp_Ax2, gp_Dir
+
+    from simple_3d_step.core.solidifier import (
+        _audit_cross_kernel_solid,
+        _split_outer_touching_holes,
+    )
+
+    # Thick hollow frustum with a radial through-slot touching the bottom rim
+    outer = BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0, 0, 1)), 40.0, 30.0, 10.0).Solid()
+    inner = BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(0.0, 0.0, -1.0), gp_Dir(0, 0, 1)), 25.0, 20.0, 12.0).Solid()
+    frustum = _extract_solids(BRepAlgoAPI_Cut(outer, inner).Shape())[0]
+    # Drill a circular hole tangent to Z=0 bottom rim on the outer conical face (center at Z=3, R=3)
+    hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, 3.0), gp_Dir(1, 0, 0)), 3.0, 50.0).Solid()
+    slotted = _extract_solids(BRepAlgoAPI_Cut(frustum, hole).Shape())[0]
+
+    logs: list[str] = []
+    healed = _split_outer_touching_holes(slotted, logs)
+    sanitized = _sanitize_for_step_compat(healed, logs)
+    out_step = save_shape_to_step(sanitized, tmp_path / "conical_pinch_hole.step")
+    reloaded = load_step_assembly(out_step).parts[0].shape
+
+    audit = _audit_cross_kernel_solid(reloaded)
+    assert audit.solid_count == 1
+    assert audit.shell_count == 1
+    assert audit.is_watertight is True
+    assert audit.brep_valid is True
+    assert audit.mismatched_ori_edges == 0
+    assert audit.nm_edge_count == 0
+    assert audit.mesh_fail_profiles == 0
+    assert audit.lacking_wire_count == 0
+
+
+def test_surgical_micro_sliver_cleanup_preserves_valid_thin_strip(tmp_path: Path) -> None:
+    """Surgical micro-sliver cleanup must not collapse valid >1e-4 mm^2 thin strips."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+
+    from simple_3d_step.core.solidifier import (
+        _audit_cross_kernel_solid,
+        _clean_micro_sliver_faces,
+    )
+
+    base = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 20.0, 20.0, 10.0).Solid()
+    # A valid 0.002 mm x 10 mm (= 0.02 mm^2) step strip
+    step = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 10.0), 10.0, 10.0, 0.002).Solid()
+    solid = _extract_solids(BRepAlgoAPI_Fuse(base, step).Shape())[0]
+
+    logs: list[str] = []
+    cleaned = _clean_micro_sliver_faces(solid, logs)
+    sanitized = _sanitize_for_step_compat(cleaned, logs)
+    out_step = save_shape_to_step(sanitized, tmp_path / "thin_strip_preserved.step")
+    reloaded = load_step_assembly(out_step).parts[0].shape
+
+    audit = _audit_cross_kernel_solid(reloaded)
+    assert audit.is_clean is True
+    assert audit.micro_face_count == 0
+    assert audit.sub_parasolid_edge_count == 0
+
+
+def test_connect_floating_islands_multi_wave_and_ignores_inverted_debris() -> None:
+    """Multi-wave batched bridging connects chained islands (Wave 1 -> Wave 2) while skipping
+    inverted negative-volume shells and sub-0.001 mm^3 boolean sliver debris.
+    """
+    from simple_3d_step.core.solidifier import _connect_floating_islands
+
+    # Main block: X in [0, 20], Y in [0, 20], Z in [0, 20]
+    main_blk = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 20.0, 20.0, 20.0).Solid()
+    # Wave 1 sub-assembly: 1.5 mm gap from main_blk (X in [21.5, 31.5])
+    sub_asm = BRepPrimAPI_MakeBox(gp_Pnt(21.5, 2.0, 2.0), 10.0, 16.0, 16.0).Solid()
+    # Wave 2 satellite: 1.5 mm gap from sub_asm (X in [33.0, 39.0], > 3 mm from main_blk)
+    satellite = BRepPrimAPI_MakeBox(gp_Pnt(33.0, 5.0, 5.0), 6.0, 10.0, 10.0).Solid()
+    # Independent Wave 1 part on opposite side (-X): 1.5 mm gap from main_blk
+    side_part = BRepPrimAPI_MakeBox(gp_Pnt(-7.5, 4.0, 4.0), 6.0, 12.0, 12.0).Solid()
+    # Inverted negative-volume shell (boolean void pocket artifact)
+    inv_box = BRepPrimAPI_MakeBox(gp_Pnt(20.1, 8.0, 8.0), 0.3, 0.3, 0.3).Solid()
+    inv_box.Reverse()
+    # Microscopic < 1e-3 mm^3 boolean sliver debris
+    sliver = BRepPrimAPI_MakeBox(gp_Pnt(20.05, 1.0, 1.0), 0.05, 0.05, 0.05).Solid()
+
+    logs: list[str] = []
+    merged, remaining = _connect_floating_islands(
+        main_blk,
+        [sub_asm, side_part, satellite, inv_box, sliver],
+        max_gap_mm=3.0,
+        logs=logs,
+    )
+
+    rep = validate_shape(merged)
+    assert rep.solid_count == 1
+    assert rep.shell_count == 1
+    assert rep.is_watertight is True
+    assert rep.is_valid is True
+    # Only inv_box and sliver remain unbridged; all 3 real parts bridged across Waves 1 & 2
+    assert len(remaining) == 2
+    expected_min_vol = (20 * 20 * 20) + (10 * 16 * 16) + (6 * 10 * 10) + (6 * 12 * 12)
+    assert rep.volume > expected_min_vol
+
+
+def test_min_edge_length_chord_bound_handles_closed_circle_edge() -> None:
+    """Chord-distance lower-bound pruning must still integrate closed periodic circle edges
+    (whose endpoint chord distance is 0.0) and report the exact shortest positive length.
+    """
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir
+
+    from simple_3d_step.core.shape_ops import min_non_degenerated_edge_length
+
+    # Small cylinder radius=0.05 -> closed circle circumference = 2*pi*0.05 ~= 0.314159 mm,
+    # while height (open seam edge) = 10.0 mm.
+    cyl = BRepPrimAPI_MakeCylinder(
+        gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), 0.05, 10.0
+    ).Solid()
+    expected = 2.0 * math.pi * 0.05
+    assert abs(min_non_degenerated_edge_length(cyl) - expected) < 1e-6
+
+    m = _inspect_manifold_topology(cyl, tiny_threshold=0.5)
+    assert abs(m.min_edge_len - expected) < 1e-6
+    assert m.tiny_edge_count == 2  # top and bottom closed circle edges
+
+
+def test_find_outer_touching_hole_faces_bbox_culling_exactness() -> None:
+    """Bbox-culled _find_outer_touching_hole_faces detects tangent & near-tangent holes while
+    ignoring well-separated interior holes.
+    """
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir
+
+    from simple_3d_step.core.solidifier import _find_outer_touching_hole_faces
+
+    # 1. Well-separated interior hole -> 0 touching faces
+    blk = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 20.0, 20.0, 5.0).Solid()
+    hole_center = BRepPrimAPI_MakeCylinder(
+        gp_Ax2(gp_Pnt(10.0, 10.0, -1.0), gp_Dir(0.0, 0.0, 1.0)), 3.0, 7.0
+    ).Solid()
+    clean_plate = _extract_solids(BRepAlgoAPI_Cut(blk, hole_center).Shape())[0]
+    assert _find_outer_touching_hole_faces(clean_plate, dist_tol=1e-3) == []
+
+    # 2. Near-tangent hole (5e-4 mm clearance from X=0 outer edge, no shared vertex) -> detected!
+    hole_near = BRepPrimAPI_MakeCylinder(
+        gp_Ax2(gp_Pnt(3.0 + 5e-4, 10.0, -1.0), gp_Dir(0.0, 0.0, 1.0)), 3.0, 7.0
+    ).Solid()
+    near_plate = _extract_solids(BRepAlgoAPI_Cut(blk, hole_near).Shape())[0]
+    assert len(_find_outer_touching_hole_faces(near_plate, dist_tol=1e-3)) == 2
 
 

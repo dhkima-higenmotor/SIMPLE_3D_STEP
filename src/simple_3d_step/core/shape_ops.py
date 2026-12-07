@@ -128,20 +128,35 @@ def count_shells(shape: TopoDS_Shape) -> int:
 def min_non_degenerated_edge_length(shape: TopoDS_Shape) -> float:
     """Return the shortest positive non-degenerated edge length in ``shape`` (deduplicated).
 
-    Uses ``TopExp.MapShapes_s`` so shared manifold edges are integrated once instead of twice.
+    Uses ``TopExp.MapShapes_s`` so shared manifold edges are integrated once instead of twice,
+    and skips exact curve integration whenever the straight-line chord distance between edge
+    endpoints (a strict mathematical lower bound on arc length) is already ``>= min_len``.
     Returns ``float('inf')`` when no positive-length non-degenerated edge exists.
     """
     emap = ShapeIndexedMap()
     TopExp.MapShapes_s(shape, TopAbs_EDGE, emap)
     min_len = float("inf")
     lp = GProp_GProps()
+    pnt_fn = BRep_Tool.Pnt_s
+    degen_fn = BRep_Tool.Degenerated_s
+    first_v = TopExp.FirstVertex_s
+    last_v = TopExp.LastVertex_s
+    lin_props = BRepGProp.LinearProperties_s
     for idx in range(1, emap.Extent() + 1):
         ed = to_edge(emap.FindKey(idx))
-        if not BRep_Tool.Degenerated_s(ed):
-            BRepGProp.LinearProperties_s(ed, lp)
-            elen = abs(float(lp.Mass()))
-            if 0.0 < elen < min_len:
-                min_len = elen
+        if degen_fn(ed):
+            continue
+        if min_len < float("inf"):
+            v1 = first_v(ed, False)
+            v2 = last_v(ed, False)
+            if not v1.IsNull() and not v2.IsNull():
+                chord = pnt_fn(v1).Distance(pnt_fn(v2))
+                if chord >= min_len:
+                    continue
+        lin_props(ed, lp)
+        elen = abs(float(lp.Mass()))
+        if 0.0 < elen < min_len:
+            min_len = elen
     return min_len
 
 

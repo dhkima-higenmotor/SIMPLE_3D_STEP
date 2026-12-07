@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from OCP.BRepAdaptor import BRepAdaptor_Surface
+from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.GeomAbs import (
     GeomAbs_BSplineSurface,
     GeomAbs_Cone,
@@ -36,22 +39,29 @@ _SURFACE_NAMES = {
 }
 
 
-def validate_shape(shape: TopoDS_Shape) -> ValidationReport:
-    """Inspect a TopoDS_Shape and report single-solid / watertight / surface-type metrics."""
+def validate_shape_with_analyzer(
+    shape: TopoDS_Shape,
+    *,
+    compute_surface_area: bool = True,
+) -> tuple[ValidationReport, Optional[BRepCheck_Analyzer]]:
+    """Inspect a TopoDS_Shape and also return its ``BRepCheck_Analyzer`` for reuse."""
     warnings: list[str] = []
 
     if shape is None or shape.IsNull():
-        return ValidationReport(
-            is_valid=False,
-            solid_count=0,
-            shell_count=0,
-            face_count=0,
-            free_edge_count=0,
-            is_watertight=False,
-            volume=0.0,
-            surface_area=0.0,
-            bbox_size=(0.0, 0.0, 0.0),
-            warnings=["Resulting shape is empty."],
+        return (
+            ValidationReport(
+                is_valid=False,
+                solid_count=0,
+                shell_count=0,
+                face_count=0,
+                free_edge_count=0,
+                is_watertight=False,
+                volume=0.0,
+                surface_area=0.0,
+                bbox_size=(0.0, 0.0, 0.0),
+                warnings=["Resulting shape is empty."],
+            ),
+            None,
         )
 
     solid_count = count_subshapes(shape, TopAbs_SOLID)
@@ -81,7 +91,7 @@ def validate_shape(shape: TopoDS_Shape) -> ValidationReport:
         warnings.append(f"Free-edge check warning: {exc}")
 
     volume = shape_signed_volume(shape)
-    surface_area = shape_surface_area(shape)
+    surface_area = shape_surface_area(shape) if compute_surface_area else 0.0
     bmin, bmax = shape_bbox(shape)
     sz = bmax - bmin
     bbox_size = (float(sz[0]), float(sz[1]), float(sz[2]))
@@ -110,7 +120,7 @@ def validate_shape(shape: TopoDS_Shape) -> ValidationReport:
 
     is_watertight = solid_count >= 1 and free_edge_count == 0 and volume > 0.0
 
-    return ValidationReport(
+    report = ValidationReport(
         is_valid=brep_valid and solid_count == 1 and shell_count == 1 and is_watertight,
         solid_count=solid_count,
         shell_count=shell_count,
@@ -123,3 +133,10 @@ def validate_shape(shape: TopoDS_Shape) -> ValidationReport:
         face_types=face_types,
         warnings=warnings,
     )
+    return report, analyzer
+
+
+def validate_shape(shape: TopoDS_Shape) -> ValidationReport:
+    """Inspect a TopoDS_Shape and report single-solid / watertight / surface-type metrics."""
+    report, _ = validate_shape_with_analyzer(shape)
+    return report

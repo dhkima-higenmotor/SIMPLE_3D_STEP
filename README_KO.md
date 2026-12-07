@@ -70,8 +70,8 @@ Altium Designer에서 출력된 복잡한 PCB 어셈블리 경량화에 특화�
 - **외벽 안쪽 해석적 B-Rep 내부 코어**: 유지 부품별 독립 닫힌 솔리드 3D Embree 복셀화 및 좁은 목 차단(throat-pinching) 공동 분리(`core_bridge_gap_mm = 3.5 mm`, `core_inset_mm = 2.0 mm`)를 통해 축/원주 나사구멍과 중앙 중공축을 그대로 열린 상태로 유지하면서, 26방향 하늘 가시성 보호와 함께 해석적 솔리드 원통(`MakeCylinder`)·동축 중공 튜브·구멍 보존 다각 프리즘(`MakePrism`) 코어를 생성합니다.
 - **정밀 우선 Boolean Fuse**: `fuzzy=0.0` 병렬 다중 도구 결합을 우선 시도하고 부피 보존 검증을 수행해 SolidWorks·CATIA·NX의 미세 필렛과 탄젠트 엣지 손상을 방지하며, 폴백 시 공간 근접 기반 균형 이진 트리($O(N \log N)$) 병합을 사용합니다.
 - **밀폐 내부 공동(Closed Void Shell) 완전 제거 및 경계 기반 아일랜드 검사**: 최종 후처리 단계에서 다중 쉘 내부 공동(`BRepClass3d.OuterShell_s` + `BRepBuilderAPI_MakeSolid`)과 단일 쉘 비연결 내부 공동(고속 `Face→Edge` BFS)을 모두 소거하며, 아일랜드 내부 포함 검사 시 무게중심뿐 아니라 경계 정점을 전수 확인해 리세스 커넥터가 삭제되지 않도록 보호합니다.
-- **이종 CAD 커널 SolidWorks(Parasolid) 및 OpenCASCADE CAD Assistant 호환성**: `TopAbs_INTERNAL` 탄젠트 슬릿 초정밀 재시도, 직선 비매니폴드 엣지의 6평면 용접 바 치유(곡선부 구·파이프 병행), SolidWorks 단면 절단용 특이 원추 꼭짓점 평면 절단, `UnifySameDomain`의 구면/토러스 경계 보호(`KeepShape`), `ShapeUpgrade_ShapeDivideClosed` 주기 곡면 분할, STEP `UNCERTAINTY` 클램핑(`1e-5`–`1e-3`), 3D 와이어 자기교차 스냅 및 외접 접선 첨점 용접, 0-면적 슬리버(`ShapeFix_FixSmallFace`)·2~4엣지 초박형 곡면 크레센트 분할, 단일 와이어 핀치 허리 분할, `BRepAlgoAPI_Defeaturing` 잔여 슬리버 제거, 곡률-폭 적응형 새지타 분할을 순차 수행하여 SolidWorks, eDrawings, FreeCAD, OpenCASCADE CAD Assistant(OCCT 7.x/8.x) 모두에서 단면 캡핑까지 정상 Solid Body로 열립니다.
-- **공차 분리 외관 부품 연결 및 동일 곡면 통합**: 멀티스레드 `cKDTree(workers=-1)` 탐색으로 미세 공차로 떠 있는 외관 부품(커넥터·볼트 등)을 숨겨진 내부 B-Rep 핀으로 연결하고 `ShapeUpgrade_UnifySameDomain`으로 동일 평면·곡면을 통합합니다.
+- **이종 CAD 커널 SolidWorks(Parasolid) 및 OpenCASCADE CAD Assistant 호환성**: 기준선 인식 `TopAbs_INTERNAL` 탄젠트 슬릿 초정밀 재시도, 직선 비매니폴드 엣지의 6평면 용접 바 치유(곡선부 구·파이프 병행), SolidWorks 단면 절단용 특이 원추 꼭짓점 평면 절단, `UnifySameDomain`의 구면/토러스/원추 경계 보호(`KeepShape`), `ShapeUpgrade_ShapeDivideClosed` 주기 곡면 분할, 래핑(자기접촉) 곡면 격자 분할(`_repair_wrapping_face_grid`), STEP `UNCERTAINTY` 클램핑(`1e-5`–`1e-3`), 3D 와이어 자기교차 스냅 및 외접 접선 첨점 용접, 1-ring 국소 패치 기반 0-면적 슬리버(`ShapeFix_FixSmallFace`) 정리·2~4엣지 초박형 곡면 크레센트 분할, 주기 곡면 정밀 `UIso` 자오선 및 정점 회피 각도 회전 평면 핀치 홀 분할, `BRepAlgoAPI_Defeaturing` 잔여 슬리버 제거, 곡률-폭 적응형 새지타 분할에 더해 최종 생성 후 교차 커널 1차 생성-감사-치유 루프(`_verify_and_repair_cross_kernel_solid`)로 OCCT 8.0 / 7.x, Parasolid 불변량, CAD Assistant 1.6 기본 메싱 프로파일(`MinSize=0.1 mm, Angle=20°`)까지 일관 검증하여 모든 커널에서 단면 캡핑이 정상 동작하는 Solid Body로 열립니다.
+- **다중 웨이브 배치 브리징 및 동일 곡면 통합**: 재메싱 전 `BRepTools.Clean_s`로 혼합 편차 캐시 메쉬를 정화하고 음의 체적/극미세(`1e-3 mm³` 미만) 파편을 제외한 뒤, 멀티스레드 `cKDTree(workers=-1)`로 찾은 핀을 `(island + pin)` 사전 검증 후 다중 웨이브 배치 불리언으로 일괄 결합하며, `ShapeUpgrade_UnifySameDomain`으로 동일 평면·동축 원통면을 통합합니다.
 
 ### 4. Altium PCB STEP + IDF 단순화 엔진 (`PCB Mode`)
 - **PCB 기판 정리**: PCB 기판 솔리드를 자동 판별해 외곽선과 주요 마운팅 홀(`≥ pcb_min_board_hole_mm`, 기본 `0.8 mm`)은 그대로 유지하고, 기준 미만의 미세 비아 홀(`BRepAlgoAPI_Defeaturing`) 및 동일 평면을 정리합니다.
@@ -273,12 +273,16 @@ SIMPLE_3D_STEP/
 │   ├── models.py                    # 어셈블리/가시성/솔리드화/PCB 데이터 모델
 │   ├── core/
 │   │   ├── occt_compat.py           # OCCT 7.x / 8.x 호환, 병렬 런타임 설정 및 BinTools IPC
+│   │   ├── shape_ops.py             # 공용 OCCT B-Rep 기하 쿼리, chord 하한 최소 엣지 길이 및 프로토타입 캐시
 │   │   ├── step_io.py               # XCAF STEP 입출력 (단일 솔리드 및 2단계 컬러 PCB XCAF)
 │   │   ├── idf_parser.py            # Altium IDF 2.0/3.0 (.bdf/.ldf) 파서·정합·누락 부품 보완
+│   │   ├── pcb_analyzers.py         # PCB 기판·핀 배열·동축 실린더·OBB 기하 분석기
 │   │   ├── pcb_simplifier.py        # 부품별 PCB 1-Solid 단순화 엔진 (실린더·리드·OBB·명도 보정)
 │   │   ├── tessellation.py          # 병렬 버킷 OCCT -> trimesh 테셀레이션 및 서브셋 재사용
 │   │   ├── visibility.py            # 멀티스레드 Intel Embree 2-Pass 외부 가시성 분석 엔진
-│   │   ├── solidifier.py            # 외관 보존 정밀 B-Rep 솔리드화 및 내부 공동 소거 엔진
+│   │   ├── interior_core.py         # 외벽 안쪽 해석적 B-Rep 내부 코어 (원통·튜브·다각 프리즘)
+│   │   ├── step_healing.py          # 크로스 커널 2-매니폴드 치유, 핀치/래핑 분할 및 생성 후 감사-치유 루프
+│   │   ├── solidifier.py            # 외관 보존 정밀 B-Rep 솔리드화 및 다중 웨이브 아일랜드 브리징 엔진
 │   │   ├── validator.py             # 병렬 BRepCheck_Analyzer 및 해석 곡면 구성 검증
 │   │   └── worker.py                # 스레드 예산 제어가 포함된 상주형 multiprocessing CAD 워커
 │   └── gui/
