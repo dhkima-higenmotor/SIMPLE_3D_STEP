@@ -930,13 +930,13 @@ dynamically via the `"configure_threads"` IPC command before each batch run.
 
 ---
 
-## 7. PCB Mode: Altium STEP + IDF per-component simplification
+## 7. PCB Mode: ECAD STEP (Altium / PADS / KiCad) + IDF / PADS ASCII simplification
 
 Mechanical assemblies (Sections 3–5) remove hidden internal parts and fuse everything into
 one solid. Electronic PCB assemblies require the opposite semantic contract: **keep every
 mounted component separate, simplify each component to one watertight analytic solid with
-its original color and identity preserved, and supplement missing parts from Altium IDF
-(`.bdf`/`.ldf`)**.
+its original color and identity preserved, and supplement missing parts from IDF
+(`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) or PADS PowerPCB/Layout ASCII (`.asc`)**.
 
 ### 7.1 Two-level XCAF hierarchy extraction & prototype caching
 
@@ -966,23 +966,35 @@ emitted as a 2-level Altium-compatible `RefDes → LeafName` assembly node refer
 prototype via `TopLoc_Location`. This preserves both component naming levels and colors
 (`AP214`/`AP242`) while compressing large PCBs by **~60–90%**.
 
-### 7.2 PCB substrate cleanup and selective via defeaturing
+### 7.2 PCB substrate cleanup, artwork-layer filtering, and selective via defeaturing
 
 Board solid(s) are identified by large XY footprint area ($A_{xy} \ge 0.35 A_{\max}$),
 thin slab thickness ($0.25 \le \Delta z \le 6.5\text{ mm}$, aspect $\ge 5$), and optional
 naming cues (`PCB`, `BOARD`, `FR4`, `SUBSTRATE`). Unlike mounted components, the board's
-outer contour and mounting holes are never boxified. When `pcb_min_board_hole_mm`
-$d_{\min} > 0$ (default $0.8\text{ mm}$), interior vertical cylindrical faces
-($|\mathbf{a}\cdot\hat{\mathbf{z}}| > 0.95$) with diameter $2r < d_{\min}$ are removed in a
-single `BRepAlgoAPI_Defeaturing` pass (guarded by `solid_count == 1` and
+outer contour, internal cutouts, and mounting holes are never boxified. When
+`pcb_min_board_hole_mm` $d_{\min} > 0$ (default $0.8\text{ mm}$), interior vertical
+cylindrical faces ($|\mathbf{a}\cdot\hat{\mathbf{z}}| > 0.95$) with diameter $2r < d_{\min}$
+are removed in a single `BRepAlgoAPI_Defeaturing` pass (guarded by `solid_count == 1` and
 $V' \ge 0.98 V$), followed by `ShapeUpgrade_UnifySameDomain`.
 
-### 7.3 Full-vertex 2D rotating-calipers OBB
+**Non-component PCB artwork/copper/pad/via filtering (`core/pcb_analyzers.py::_detect_board_artwork_indices`).**
+PADS/KiCad STEP exports frequently emit board-level copper pours (`_copper`), solder pads
+(`_pad`), vias (`_via`), traces, or silkscreen graphics as single multi-body compound groups
+spanning the entire PCB inside the board thickness band. Treating such sparse layers as
+mounted components would boxify them into giant board-swallowing monoliths and pollute IDF
+overlap matching. Before heatsink detection, simplification, and IDF footprint extraction,
+`_detect_board_artwork_indices` strips any non-board group that matches artwork naming
+patterns (within a board's Z-band with sparse fill ratio) **or** satisfies a geometry-only
+fallback for unnamed layers ($\ge 20$ scattered sub-bodies inside a board's Z-band, spanning
+a large fraction of the board XY area with fill ratio $< 0.06$), supporting both single-board
+and stacked multi-board assemblies.
 
-Altium often bakes component rotations (e.g., $45^\circ$ or $115^\circ$ FPC connectors)
-directly into leaf B-Rep coordinates rather than XCAF instance transforms. To guarantee an
-exact tight envelope without partial-geometry shrinkage on high-vertex packages (such as
-324-ball BGAs), `core/pcb_simplifier.py::_collect_shape_points` maps **all** unique
+### 7.3 Full-vertex 2D rotating-calipers OBB with vertical wall stabilization
+
+ECAD STEP exports often bake component rotations (e.g., $25^\circ$, $45^\circ$, or $115^\circ$
+connectors) directly into leaf B-Rep coordinates rather than XCAF instance transforms. To
+guarantee an exact tight envelope without partial-geometry shrinkage on high-vertex packages
+(such as 324-ball BGAs), `core/pcb_simplifier.py::_collect_shape_points` maps **all** unique
 topological vertices via `TopExp.MapShapes_s(..., TopAbs_VERTEX)` (plus curved-edge
 samples when vertex count is sparse), projects them to XY, computes the 2D convex hull,
 and evaluates exact rotating calipers over every hull edge angle $\theta \in [0, \pi/2)$:
@@ -994,9 +1006,12 @@ and evaluates exact rotating calipers over every hull edge angle $\theta \in [0,
 ```
 
 where $(u_i, v_i) = (x_i\cos\theta + y_i\sin\theta,\; -x_i\sin\theta + y_i\cos\theta)$.
-Angles within $1^\circ$ of $0^\circ/90^\circ$ (or within $1.5\%$ of axis-aligned area)
-snap cleanly to axis alignment while arbitrary angles (e.g., $115.00^\circ$) are preserved
-to machine precision.
+To prevent asymmetric pins or chamfered housings from skewing the box angle,
+`_dominant_vertical_wall_angle_rad` inspects vertical planar housing faces and supplies a
+`preferred_angle_rad` hint to `_min_area_rect_2d` whenever that angle yields near-minimal
+area. Angles within $1^\circ$ of $0^\circ/90^\circ$ (or within $1.5\%$ of axis-aligned area)
+snap cleanly to axis alignment while arbitrary angles (e.g., $25.00^\circ$, $115.00^\circ$)
+are preserved to machine precision.
 
 ### 7.4 Per-component geometric classification & single-solid fusion
 
@@ -1021,8 +1036,16 @@ $\max(w, d, h) \le \text{pcb\_exclude\_small\_part\_mm}$ when enabled):
    empty notches via 1D gap clustering, and collapsed into one rectangular prism per bank
    with a $0.06\text{ mm}$ inward overlap into the main body box. All primitives are fused
    via `BRepAlgoAPI_Fuse` + `ShapeUpgrade_UnifySameDomain` into 1 watertight solid (with
-   fuzzy retry and guaranteed single-OBB-box fallback).
-4. **Compact SMDs & general parts**: Parts with $\max(w, d, h) \le \text{pcb\_small\_part\_box\_mm}$
+   a volume-bloat guard rejecting any fused result exceeding $1.15\,V_{\text{OBB}}$, fuzzy
+   retry, and guaranteed single-OBB-box fallback).
+4. **Stepped single-body THT/shrouded connectors (`_try_simplify_stepped_single_body`)**:
+   Complex single-body connectors exported as one monolithic solid (such as XT60 power
+   connectors, pin headers, or right-angle shrouded headers with $\max\text{dim} \ge 5\text{ mm}$,
+   $h \ge 3\text{ mm}$, $\text{fill} < 0.48$, and face count $> \text{preserve\_simple\_max\_faces}$)
+   are sliced along Z in the local OBB frame into 2–4 clean tiers based on face footprints
+   and fused into 1 watertight `connector_fused` solid whenever total volume is reduced below
+   $0.90\,V_{\text{OBB}}$.
+5. **Compact SMDs & general parts**: Parts with $\max(w, d, h) \le \text{pcb\_small\_part\_box\_mm}$
    collapse directly into one canonicalized OBB box (6 faces).
 
 ### 7.5 Representative color extraction & minimum-brightness lift
@@ -1041,22 +1064,31 @@ If $L < L_{\min}$: near-black achromatic colors map to neutral dark charcoal
 $(L_{\min}, L_{\min}, L_{\min})$; tinted dark colors scale uniformly by $L_{\min}/L$ to
 preserve hue (blending smoothly toward white only if any channel would exceed $1.0$).
 
-### 7.6 Altium IDF (`.bdf`/`.ldf`) alignment & strict non-overwrite supplementation
+### 7.6 IDF (`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) & PADS ASCII (`.asc`) alignment and supplementation
 
 `core/idf_parser.py` parses IDF 2.0/3.0 board (`.bdf`/`.brd`/`.emn`) and library
-(`.ldf`/`.pro`/`.emp`) files (`MM` or `THOU` $\times 0.0254$, quoted identifiers, arcs and
-$360^\circ$ circular footprints). Alignment to the STEP PCB board evaluates candidate
-$90^\circ$-multiple XY rotations against STEP component centroids, then refines `(dx, dy)`
-by the median residual of matched components (snapping sub-$0.05\text{ mm}$ drift to
-exact `0.0`). `BOTTOM`-side placements mirror footprint $X$ before rotation and extrude
-downward from `board_z_bottom - z_offset`.
+(`.ldf`/`.pro`/`.emp`) files (`MM` or `THOU` $\times 0.0254$, quoted identifiers, arcs,
+$360^\circ$ circular footprints, and 2D OBB recovery for rotated `.emp` polygons) and
+dispatches PADS PowerPCB/Layout ASCII `.asc` files to `core/pads_asc_parser.py`
+(`BASIC`/`METRIC`/`MILS`/`INCHES` units, analytic board outline arcs and circular/polygonal
+cutouts, stackup thickness, `Geometry.Height`, `*PARTDECAL*` footprints, pad-stack drilled
+holes, and exact PADS bottom-side mirroring $\text{Mirror}_X(R(\theta)\mathbf{p}) = R(-\theta)\text{Mirror}_X(\mathbf{p})$).
+`find_matching_idf_files` also strips trailing `_3D` suffixes on STEP stems so files such as
+`BOARD_3D.step` automatically pair with `BOARD.emn`/`.emp` or `BOARD.asc`.
+
+Alignment to the STEP PCB board evaluates candidate $90^\circ$-multiple XY rotations against
+STEP component centroids, then refines `(dx, dy)` by the median residual of matched components
+(snapping sub-$0.05\text{ mm}$ drift to exact `0.0`). `BOTTOM`-side placements mirror
+footprint $X$ before rotation and extrude downward from `board_z_bottom - z_offset`.
 
 To guarantee zero pollution of established STEP models, deduplication checks **exact
 case-insensitive `RefDes` match** against STEP components first, followed by token and
 same-side XY overlap checks ($\text{IoU}_{\min} \ge 0.30$). Already-present (and
 intentionally small-part-excluded) STEP components are never replaced; zero-height
-`HOLE`/`FIDUCIAL` records are skipped; only truly missing placed components are added as
-rotated single-solid boxes.
+`HOLE`/`FIDUCIAL` records — as well as explicit mounting-hole footprints (e.g.,
+`HOLE__3.7MM_X_5.5MM`) coincident with a `.DRILLED_HOLES` entry ($d \ge 1.5\text{ mm}$,
+distance $\le 0.5\text{ mm}$) even when given a placeholder height by an IDF converter — are
+skipped; only truly missing placed components are added as rotated single-solid boxes.
 
 ---
 
@@ -1116,7 +1148,7 @@ drops.
 | `pcb_remove_text_features` | on | drop tiny surface-mounted engraved/embossed text & logo bodies |
 | `pcb_small_part_box_mm` | 4.0 mm | collapse compact SMD components directly into 1 canonical OBB box |
 | `pcb_preserve_colors` | on | preserve representative body RGB colors in `AP214`/`AP242` XCAF STEP |
-| `pcb_use_idf_supplement` | on | match sibling `.bdf`/`.ldf` IDF files and add STEP-missing parts as boxes |
+| `pcb_use_idf_supplement` | on | match sibling IDF (`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) or PADS `.asc` files and add STEP-missing parts as boxes |
 
 The inset and the grid pitch are coupled: the code enforces
 $\text{inset} \ge 2.2h$ (and the solid-wall weld stays $\ge 1.6h$ from exterior air), so a

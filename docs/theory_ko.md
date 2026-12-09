@@ -910,11 +910,12 @@ T_{\text{worker}} = \max\!\left(1,\ \lfloor C / W \rfloor\right).
 
 ---
 
-## 7. PCB Mode: Altium STEP + IDF 부품별 단순화
+## 7. PCB Mode: ECAD STEP (Altium / PADS / KiCad) + IDF / PADS ASCII 부품별 단순화
 
 기구 어셈블리(3~5장)는 숨겨진 내부 부품을 제거하고 전체를 1개의 솔리드로 결합합니다. 반면
 전자회로 PCB 어셈블리는 **실장된 개별 부품을 유지하되 각 부품을 1개의 Watertight 해석적
-솔리드로 단순화하고, 원래 본체 색상과 부품 계층 명칭을 보존하며, Altium IDF(`.bdf`/`.ldf`)로
+솔리드로 단순화하고, 원래 본체 색상과 부품 계층 명칭을 보존하며, IDF(`.bdf`/`.ldf`,
+`.brd`/`.pro`/`.lib`, `.emn`/`.emp`) 또는 PADS PowerPCB/Layout ASCII(`.asc`)로
 누락 부품만 보완**하는 별도 파이프라인을 사용합니다.
 
 ### 7.1 2단계 XCAF 계층 추출 및 프로토타입 캐싱/인스턴싱
@@ -941,21 +942,30 @@ $\pm 90^\circ$ 정규화) 및 수직 실린더를 `leaf_name` 이름의 단일 X
 각 인스턴스를 Altium과 동일한 2단계 `RefDes → LeafName` 어셈블리 노드로 배치합니다. 이를
 통해 두 단계 명칭과 색상(`AP214`/`AP242`)을 모두 유지하면서 파일 크기를 **약 60~90%** 줄입니다.
 
-### 7.2 PCB 기판 정리 및 선택적 비아 홀 디피처링
+### 7.2 PCB 기판 정리, 아트워크 레이어 필터링 및 선택적 비아 홀 디피처링
 
 기판 솔리드는 넓은 XY 투영 면적($A_{xy} \ge 0.35 A_{\max}$), 얇은 평판 두께
 ($0.25 \le \Delta z \le 6.5\text{ mm}$, 종횡비 $\ge 5$) 및 이름 휴리스틱(`PCB`, `BOARD`,
-`FR4`, `SUBSTRATE`)으로 자동 판별합니다. 기판 외곽선과 마운팅 홀은 박스화하지 않고 원본을
-유지하며, `pcb_min_board_hole_mm` ($d_{\min} > 0$, 기본 $0.8\text{ mm}$) 설정 시 내부 수직
-원통면($|\mathbf{a}\cdot\hat{\mathbf{z}}| > 0.95$, 직경 $2r < d_{\min}$)만 일괄
+`FR4`, `SUBSTRATE`)으로 자동 판별합니다. 기판 외곽선·내부 컷아웃·마운팅 홀은 박스화하지
+않고 원본을 유지하며, `pcb_min_board_hole_mm` ($d_{\min} > 0$, 기본 $0.8\text{ mm}$) 설정 시
+내부 수직 원통면($|\mathbf{a}\cdot\hat{\mathbf{z}}| > 0.95$, 직경 $2r < d_{\min}$)만 일괄
 `BRepAlgoAPI_Defeaturing`으로 메우고(`solid_count == 1` 및 $V' \ge 0.98 V$ 검증)
 `ShapeUpgrade_UnifySameDomain`으로 동일 평면을 통합합니다.
 
-### 7.3 전체 정점 기반 2D Rotating Calipers OBB
+**비부품 PCB 아트워크/동박/패드/비아 레이어 자동 필터링 (`core/pcb_analyzers.py::_detect_board_artwork_indices`).**
+PADS/KiCad 기반 STEP 출력은 기판 전역의 동박(`_copper`), 솔더 패드(`_pad`), 비아(`_via`),
+배선(`_trace`), 실크스크린 등을 기판 두께 구간 내부의 단일 다중 바디 컴파운드 그룹으로 내보내는
+경우가 많습니다. 이를 일반 실장 부품으로 취급하면 기판 전체를 삼키는 거대 모노리스로 팽창하고
+IDF 겹침 판정까지 왜곡됩니다. 따라서 히트싱크 판정·부품 단순화·IDF 풋프린트 추출 직전에,
+아트워크 명칭 패턴에 일치하거나(기판 Z 범위 내 희소 충진률) 무명 레이어라도 기하 폴백 조건
+(기판 Z 범위 내 $\ge 20$개 산재 서브 바디, 기판 XY 상당 면적 점유, 충진률 $< 0.06$)을 만족하는
+비부품 그룹을 단일·다중 적층 보드 환경 모두에서 자동 제거합니다.
 
-Altium STEP은 $45^\circ$·$115^\circ$ 등으로 회전 실장된 부품의 회전을 XCAF 인스턴스 변환이
-아닌 리프 형상 좌표에 직접 구워 넣는 경우가 많습니다. BGA(324볼)나 다핀 커넥터처럼 정점이
-많은 부품에서도 일부 정점 절단으로 인한 왜곡이 발생하지 않도록
+### 7.3 수직 벽면 안정화 기반 전체 정점 2D Rotating Calipers OBB
+
+ECAD STEP은 $25^\circ$·$45^\circ$·$115^\circ$ 등으로 회전 실장된 부품의 회전을 XCAF 인스턴스
+변환이 아닌 리프 형상 좌표에 직접 구워 넣는 경우가 많습니다. BGA(324볼)나 다핀 커넥터처럼
+정점이 많은 부품에서도 일부 정점 절단으로 인한 왜곡이 발생하지 않도록
 `core/pcb_simplifier.py::_collect_shape_points`는 `TopExp.MapShapes_s(..., TopAbs_VERTEX)`로
 **모든 고유 정점**을 수집(정점이 적은 순수 원통은 곡선 엣지 샘플링 병행)하고, XY 볼록 껍질
 (Convex Hull)의 모든 변 방향 $\theta \in [0, \pi/2)$에 대해 최소 면적 직사각형을 구합니다.
@@ -967,8 +977,10 @@ Altium STEP은 $45^\circ$·$115^\circ$ 등으로 회전 실장된 부품의 회�
 ```
 
 여기서 $(u_i, v_i) = (x_i\cos\theta + y_i\sin\theta,\; -x_i\sin\theta + y_i\cos\theta)$입니다.
-$0^\circ/90^\circ$에서 $1^\circ$ 이내(또는 축정렬 면적의 $1.5\%$ 이내)면 깔끔하게 축정렬로
-스냅하고, 임의 각도(예: $115.00^\circ$)는 오차 없이 그대로 보존합니다.
+비대칭 핀이나 모따기 형상에 의해 박스 각도가 틀어지지 않도록 `_dominant_vertical_wall_angle_rad`가
+지배적 수직 평면 하우징 벽면 각도를 추출해 `_min_area_rect_2d`에 `preferred_angle_rad` 힌트로
+제공합니다. $0^\circ/90^\circ$에서 $1^\circ$ 이내(또는 축정렬 면적의 $1.5\%$ 이내)면 깔끔하게
+축정렬로 스냅하고, 임의 각도(예: $25.00^\circ$, $115.00^\circ$)는 오차 없이 그대로 보존합니다.
 
 ### 7.4 부품 형상 분류 및 단일 Solid 결합
 
@@ -984,12 +996,19 @@ $0^\circ/90^\circ$에서 $1^\circ$ 이내(또는 축정렬 면적의 $1.5\%$ 이
    넓은 사각 베이스($\max(w_b, d_b) > 2.16 r$)가 있으면 사각 베이스 박스와 축 방향
    $0.05\text{ mm}$ 중첩 후 1개 Solid로 병합합니다.
 3. **다중 바디 IC 칩 및 커넥터(본체 + 냉각판 + 리드/핀 군집)**: 주 본체 외부의 서브 바디를
-   주요 블록(냉각판·방열 탭·하우징  shroud, $V \ge 0.12 V_{\text{main}}$)과 리드/핀으로
+   주요 블록(냉각판·방열 탭·하우징 shroud, $V \ge 0.12 V_{\text{main}}$)과 리드/핀으로
    분류합니다. 리드는 로컬 OBB 6개 면(`left`/`right`/`front`/`back`/`bottom`/`top`)별
    뱅크로 묶고 넓은 빈 구간은 1D 갭 클러스터링으로 분할한 뒤, 본체 방향으로 $0.06\text{ mm}$
    중첩된 단순 직육면체로 만들어 `BRepAlgoAPI_Fuse` + `ShapeUpgrade_UnifySameDomain`으로
-   1개의 Watertight Solid를 생성합니다(실패 시 fuzzy 재시도 및 단일 OBB 박스 폴백 보장).
-4. **소형 SMD 및 일반 부품**: $\max(w, d, h) \le \text{pcb\_small\_part\_box\_mm}$인 컴팩트
+   1개의 Watertight Solid를 생성합니다($V_{\text{fused}} > 1.15\,V_{\text{OBB}}$ 부피 팽창
+   가드, fuzzy 재시도 및 단일 OBB 박스 폴백 보장).
+4. **스텝형 단일 바디 THT/슈라우드 커넥터 (`_try_simplify_stepped_single_body`)**:
+   하나의 단일 솔리드로 출력된 복잡한 커넥터(`XT60`, 핀헤더, 직각 슈라우드 헤더 등:
+   $\max\text{dim} \ge 5\text{ mm}$, $h \ge 3\text{ mm}$, $\text{fill} < 0.48$, 면 수
+   $> \text{preserve\_simple\_max\_faces}$)는 로컬 OBB 좌표계에서 면 풋프린트 분포를
+   기준으로 Z축 2~4단 계단식 프리즘으로 분할하고, 결합 부피가 $0.90\,V_{\text{OBB}}$ 미만으로
+   줄어들 때 1개의 Watertight `connector_fused` 솔리드로 통합합니다.
+5. **소형 SMD 및 일반 부품**: $\max(w, d, h) \le \text{pcb\_small\_part\_box\_mm}$인 컴팩트
    부품은 정규화 OBB 단일 직육면체(6면)로 바로 단순화합니다.
 
 ### 7.5 대표 본체 색상 추출 및 최소 명도 자동 보정
@@ -1008,20 +1027,28 @@ $L < L_{\min}$인 경우 무채색 검정은 읽기 편한 다크 차콜 $(L_{\m
 보정하고, 유채색 어두운 색상은 색조를 유지한 채 $L_{\min}/L$ 배율로 밝기를 끌어올립니다
 (채널이 $1.0$을 초과하는 고채도 색상은 클리핑 없이 부드럽게 선형 보간).
 
-### 7.6 Altium IDF (`.bdf`/`.ldf`) 정합 및 엄격한 비(非)대체 보완
+### 7.6 IDF (`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) 및 PADS ASCII (`.asc`) 정합과 비(非)대체 보완
 
 `core/idf_parser.py`는 IDF 2.0/3.0 보드(`.bdf`/`.brd`/`.emn`) 및 라이브러리(`.ldf`/`.pro`/`.emp`)
-파일(`MM` / `THOU` $\times 0.0254$, 따옴표 문자열, 원호 및 $360^\circ$ 원형 풋프린트)을
-파싱합니다. STEP 기판과 IDF 외곽선을 $90^\circ$ 단위 후보 회전으로 정렬한 뒤, 매칭된 STEP
-부품 중심점의 중앙값 잔차(median residual)로 `(dx, dy)`를 정밀 보정($0.05\text{ mm}$ 미만은
-정확한 `0.0` 스냅)합니다. `BOTTOM` 면 부품은 회전 전 $X$ 미러링을 적용해 기판 하단
-`board_z_bottom - z_offset` 아래로 돌출시킵니다.
+파일(`MM` / `THOU` $\times 0.0254$, 따옴표 문자열, 원호, $360^\circ$ 원형 풋프린트, 회전된 `.emp`
+폴리곤 2D OBB 복원)을 파싱하며, PADS PowerPCB/Layout ASCII(`.asc`) 파일은 `core/pads_asc_parser.py`로
+처리합니다(`BASIC`/`METRIC`/`MILS`/`INCHES` 단위, 해석적 원호 기판 외곽선·원형/다각 컷아웃,
+스택업 두께, `Geometry.Height`, `*PARTDECAL*` 풋프린트, 패드스택 드릴 홀, PADS 하면 미러링
+$\text{Mirror}_X(R(\theta)\mathbf{p}) = R(-\theta)\text{Mirror}_X(\mathbf{p})$ 지원). 또한
+`find_matching_idf_files`는 STEP 파일명의 `_3D` 접미사를 자동 제거하여 `BOARD_3D.step`과
+`BOARD.emn`/`.emp` 또는 `BOARD.asc`를 자동 매칭합니다.
+
+STEP 기판과 IDF/ASC 외곽선을 $90^\circ$ 단위 후보 회전으로 정렬한 뒤, 매칭된 STEP 부품 중심점의
+중앙값 잔차(median residual)로 `(dx, dy)`를 정밀 보정($0.05\text{ mm}$ 미만은 정확한 `0.0` 스냅)합니다.
+`BOTTOM` 면 부품은 회전 전 $X$ 미러링을 적용해 기판 하단 `board_z_bottom - z_offset` 아래로 돌출시킵니다.
 
 이미 STEP에 존재하는 부품의 오염·대체를 원천 차단하기 위해, **대소문자 무시 `RefDes` 정확
 일치**를 1순위로 대조하고 동일 면 XY 겹침($\text{IoU}_{\min} \ge 0.30$)을 보조 확인합니다.
 STEP에 이미 존재하는 부품(소형 제외 옵션으로 사용자가 의도적으로 제외한 부품 포함)은 절대
-덮어쓰거나 재추가하지 않으며, 높이 0인 `HOLE`/`FIDUCIAL` 항목도 제외하고 실제로 STEP에서
-누락된 부품만 회전 직육면체 Solid로 보완합니다.
+덮어쓰거나 재추가하지 않으며, 높이 0인 `HOLE`/`FIDUCIAL` 항목뿐 아니라 IDF 변환기가 임의 높이를
+부여한 마운팅 홀 풋프린트(예: `HOLE__3.7MM_X_5.5MM`)가 `.DRILLED_HOLES`($d \ge 1.5\text{ mm}$,
+거리 $\le 0.5\text{ mm}$) 위에 직접 겹치는 경우도 자동 제외하여 실제로 STEP에서 누락된 부품만
+회전 직육면체 Solid로 보완합니다.
 
 ---
 
@@ -1081,7 +1108,7 @@ $K$ = 샘플당 광선 수, $R_{\text{grid}}$ = 코어 격자 해상도라 하�
 | `pcb_remove_text_features` | on | 본체 표면의 미세 각인/양각 글자·로고 바디 제거 |
 | `pcb_small_part_box_mm` | 4.0 mm | 컴팩트 SMD 부품을 단일 정규화 OBB 직육면체로 직결 단순화 |
 | `pcb_preserve_colors` | on | `AP214`/`AP242` XCAF STEP에 부품 대표 RGB 색상 보존 |
-| `pcb_use_idf_supplement` | on | 동명 `.bdf`/`.ldf` IDF 대조 후 STEP 누락 부품만 직육면체 보완 |
+| `pcb_use_idf_supplement` | on | 동명 IDF(`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) 또는 PADS `.asc` 대조 후 STEP 누락 부품만 직육면체 보완 |
 
 안전 여백과 격자 피치는 결합되어 있습니다. 코드는
 $\text{inset} \ge 2.2h$ 를 강제하고(내벽 용접은 외부 공기로부터 $\ge 1.6h$ 유지) 격자가

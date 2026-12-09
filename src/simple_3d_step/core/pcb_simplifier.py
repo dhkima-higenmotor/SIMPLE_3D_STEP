@@ -54,9 +54,11 @@ from simple_3d_step.core.pcb_analyzers import (
     _collect_coaxial_cylinders,
     _collect_shape_points,
     _count_freeform_faces,
+    _detect_board_artwork_indices,
     _detect_board_indices,
     _detect_heatsink_indices,
     _detect_hex_prism,
+    _dominant_vertical_wall_angle_rad,
     _ensure_min_brightness,
     _extract_representative_color,
     _filter_text_bodies,
@@ -845,11 +847,177 @@ def _simplify_multi_body_ic_or_connector(
     if fused is None:
         return None
 
+    # Guard against scattered multi-body groups bloating beyond the component's own OBB
+    all_u0 = min(b[0] for b in primitive_boxes)
+    all_u1 = max(b[1] for b in primitive_boxes)
+    all_v0 = min(b[2] for b in primitive_boxes)
+    all_v1 = max(b[3] for b in primitive_boxes)
+    all_z0 = min(b[4] for b in primitive_boxes)
+    all_z1 = max(b[5] for b in primitive_boxes)
+    obb_cap_vol = max(1e-6, (all_u1 - all_u0) * (all_v1 - all_v0) * (all_z1 - all_z0))
+    if _shape_volume(fused) > obb_cap_vol * 1.15:
+        return None
+
     return PcbSimplifiedPart(
         name=comp.name,
         shape=fused,
         color=color,
         category="ic_fused" if lead_bank_count > 0 else "connector_fused",
+        ref_des=comp.ref_des,
+        leaf_name=comp.leaf_name,
+        original_bodies=len(comp.bodies),
+        original_faces=comp.total_faces,
+        simplified_faces=_count_subshapes(fused, TopAbs_FACE),
+        solid_count=1,
+    )
+
+
+def _try_simplify_stepped_single_body(
+    comp: PcbComponentGroup,
+    body: PcbSubBody,
+    origin_xy: tuple[float, float],
+    obb_size: tuple[float, float, float],
+    angle_rad: float,
+    cfg: PcbSimplifyConfig,
+    color: Optional[RGBColor],
+) -> Optional[PcbSimplifiedPart]:
+    """Simplify complex stepped single-body connectors (e.g. THT XT60, pin headers) into 2-4 Z-tiers.
+
+    PADS/KiCad STEP exports often merge connector housings and protruding THT pins into a single
+    high-face solid. Slicing its local-frame face footprints along Z separates wide housings from
+    narrower protruding pin tails so the housing does not punch through the PCB substrate.
+    """
+    if not cfg.simplify_leads:
+        return None
+    w, d, h = obb_size
+    if max(w, d, h) < 5.0 or h < 3.0:
+        return None
+    obb_vol = max(1e-6, w * d * h)
+    if (body.volume / obb_vol) >= 0.48:
+        return None
+
+    z_min = float(body.bbox_min[2])
+    z_max = float(body.bbox_max[2])
+    z_span = z_max - z_min
+    if z_span < 3.0:
+        return None
+
+    n_bins = max(8, min(18, int(round(z_span / 0.55))))
+    bin_dz = z_span / n_bins
+    # Accumulate local (u0, u1, v0, v1) bounds per Z-bin from every face's local bbox
+    bin_u0 = [float("inf")] * n_bins
+    bin_u1 = [float("-inf")] * n_bins
+    bin_v0 = [float("inf")] * n_bins
+    bin_v1 = [float("-inf")] * n_bins
+
+    exp = TopExp_Explorer(body.shape, TopAbs_FACE)
+    while exp.More():
+        face = to_face(exp.Current())
+        try:
+            fu0, fu1, fv0, fv1, fz0, fz1 = _world_to_local_bbox(face, origin_xy, angle_rad)
+            b_lo = max(0, min(n_bins - 1, int((fz0 - z_min) / bin_dz)))
+            b_hi = max(0, min(n_bins - 1, int((fz1 - z_min - 1e-6) / bin_dz)))
+            for bi in range(b_lo, b_hi + 1):
+                if fu0 < bin_u0[bi]:
+                    bin_u0[bi] = fu0
+                if fu1 > bin_u1[bi]:
+                    bin_u1[bi] = fu1
+                if fv0 < bin_v0[bi]:
+                    bin_v0[bi] = fv0
+                if fv1 > bin_v1[bi]:
+                    bin_v1[bi] = fv1
+        except Exception:
+            pass
+        exp.Next()
+
+    valid_bins: list[tuple[float, float, float, float, float, float]] = []
+    for bi in range(n_bins):
+        if bin_u0[bi] < bin_u1[bi] and bin_v0[bi] < bin_v1[bi]:
+            bz0 = z_min + bi * bin_dz
+            bz1 = z_min + (bi + 1) * bin_dz
+            valid_bins.append((bin_u0[bi], bin_u1[bi], bin_v0[bi], bin_v1[bi], bz0, bz1))
+
+    if len(valid_bins) < 2:
+        return None
+
+    # Merge adjacent Z-bins with similar XY footprints into clean stepped tiers
+    tol_u = max(0.65, 0.14 * w)
+    tol_v = max(0.65, 0.14 * d)
+    tiers: list[list[float]] = [list(valid_bins[0])]
+    for cur in valid_bins[1:]:
+        prev = tiers[-1]
+        if (
+            abs(cur[0] - prev[0]) <= tol_u
+            and abs(cur[1] - prev[1]) <= tol_u
+            and abs(cur[2] - prev[2]) <= tol_v
+            and abs(cur[3] - prev[3]) <= tol_v
+        ):
+            prev[0] = min(prev[0], cur[0])
+            prev[1] = max(prev[1], cur[1])
+            prev[2] = min(prev[2], cur[2])
+            prev[3] = max(prev[3], cur[3])
+            prev[5] = cur[5]
+        else:
+            tiers.append(list(cur))
+
+    # Collapse overly fine tiers by absorbing narrowest-height tiers until <= 4 tiers remain
+    while len(tiers) > 4:
+        min_i = min(range(len(tiers)), key=lambda i: tiers[i][5] - tiers[i][4])
+        if min_i == 0:
+            nbr = 1
+        elif min_i == len(tiers) - 1:
+            nbr = len(tiers) - 2
+        else:
+            # Merge with neighbor having closer XY area
+            a_cur = (tiers[min_i][1] - tiers[min_i][0]) * (tiers[min_i][3] - tiers[min_i][2])
+            a_lo = (tiers[min_i - 1][1] - tiers[min_i - 1][0]) * (tiers[min_i - 1][3] - tiers[min_i - 1][2])
+            a_hi = (tiers[min_i + 1][1] - tiers[min_i + 1][0]) * (tiers[min_i + 1][3] - tiers[min_i + 1][2])
+            nbr = (min_i - 1) if abs(a_lo - a_cur) <= abs(a_hi - a_cur) else (min_i + 1)
+        lo_i, hi_i = min(min_i, nbr), max(min_i, nbr)
+        tiers[lo_i] = [
+            min(tiers[lo_i][0], tiers[hi_i][0]),
+            max(tiers[lo_i][1], tiers[hi_i][1]),
+            min(tiers[lo_i][2], tiers[hi_i][2]),
+            max(tiers[lo_i][3], tiers[hi_i][3]),
+            tiers[lo_i][4],
+            tiers[hi_i][5],
+        ]
+        tiers.pop(hi_i)
+
+    if len(tiers) < 2:
+        return None
+
+    # Only accept stepped tiers when they meaningfully reduce volume vs 1-box OBB
+    tier_vol_sum = sum(
+        max(0.05, t[1] - t[0]) * max(0.05, t[3] - t[2]) * max(0.05, t[5] - t[4])
+        for t in tiers
+    )
+    if tier_vol_sum >= 0.88 * obb_vol:
+        return None
+
+    # Build slightly overlapping Z-tier boxes and fuse into 1 watertight solid
+    z_overlap = 0.04
+    tier_shapes: list[TopoDS_Shape] = []
+    for idx, t in enumerate(tiers):
+        tz0 = t[4] if idx == 0 else (t[4] - z_overlap)
+        tz1 = t[5] if idx == len(tiers) - 1 else (t[5] + z_overlap)
+        tier_shapes.append(_make_local_box(t[0], t[1], t[2], t[3], tz0, tz1, origin_xy, angle_rad))
+
+    fused = _fuse_primitives_to_single_solid(tier_shapes)
+    if (
+        fused is None
+        or _count_subshapes(fused, TopAbs_SOLID) != 1
+        or not BRepCheck_Analyzer(fused).IsValid()
+    ):
+        return None
+    if _shape_volume(fused) >= 0.90 * obb_vol:
+        return None
+
+    return PcbSimplifiedPart(
+        name=comp.name,
+        shape=fused,
+        color=color if cfg.preserve_colors else None,
+        category="connector_fused",
         ref_des=comp.ref_des,
         leaf_name=comp.leaf_name,
         original_bodies=len(comp.bodies),
@@ -892,7 +1060,8 @@ def simplify_pcb_component(
         cx, cy, w, d, angle_rad = precomputed_obb
     else:
         all_pts = np.vstack([_collect_shape_points(b.shape) for b in bodies])
-        cx, cy, w, d, angle_rad = _min_area_rect_2d(all_pts[:, :2])
+        pref_ang = _dominant_vertical_wall_angle_rad(bodies) if max(comp.bbox_size) >= 4.0 else None
+        cx, cy, w, d, angle_rad = _min_area_rect_2d(all_pts[:, :2], preferred_angle_rad=pref_ang)
     z_min = float(np.min([b.bbox_min[2] for b in bodies]))
     z_max = float(np.max([b.bbox_max[2] for b in bodies]))
     h_obb = max(0.05, z_max - z_min)
@@ -928,6 +1097,13 @@ def simplify_pcb_component(
             if not cfg.preserve_colors:
                 fused_part.color = None
             return fused_part, removed_text
+
+    if len(bodies) == 1:
+        stepped_part = _try_simplify_stepped_single_body(
+            comp, bodies[0], (cx, cy), (w, d, h_obb), angle_rad, cfg, color
+        )
+        if stepped_part is not None:
+            return stepped_part, removed_text
 
     pw, pd, pang = max(0.05, w), max(0.05, d), angle_rad
     if pd > pw:
@@ -1115,7 +1291,8 @@ def simplify_pcb_assembly(
             f"Flat STEP detected: clustered into {len(components)} logical component group(s)."
         )
 
-    heatsink_indices = _detect_heatsink_indices(components, board_indices)
+    artwork_indices = _detect_board_artwork_indices(components, board_indices)
+    heatsink_indices = _detect_heatsink_indices(components, board_indices | artwork_indices)
 
     for idx in board_indices:
         components[idx].is_board = True
@@ -1124,13 +1301,23 @@ def simplify_pcb_assembly(
 
     board_comps = [c for c in components if c.is_board]
     heatsink_comps = [c for c in components if c.is_heatsink]
-    part_comps = [c for c in components if not c.is_board and not c.is_heatsink]
+    artwork_comps = [c for idx, c in enumerate(components) if idx in artwork_indices]
+    part_comps = [
+        c for idx, c in enumerate(components)
+        if not c.is_board and not c.is_heatsink and idx not in artwork_indices
+    ]
+    artwork_bodies_dropped = sum(len(c.bodies) for c in artwork_comps)
     logs.append(
         f"Detected {len(board_comps)} PCB board(s)"
         + (f", {len(heatsink_comps)} heatsink(s)" if heatsink_comps else "")
         + f", and {len(part_comps)} mounted component(s) "
         f"({orig_bodies} bodies, {orig_faces:,} faces)."
     )
+    if artwork_comps:
+        logs.append(
+            f"Filtered {len(artwork_comps)} non-component PCB artwork/copper/pad/via layer group(s) "
+            f"({artwork_bodies_dropped} bodies)."
+        )
 
     output_parts: list[PcbSimplifiedPart] = []
     board_count = 0

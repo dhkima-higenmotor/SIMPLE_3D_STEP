@@ -795,3 +795,71 @@ R1 R0805 1000 500 90.0 U N 0 -1 0 -1 0
     fp = idf.lookup_footprint("R0805", "R0805")
     assert fp is not None
     assert fp.width_mm == pytest.approx(80 * 0.0254, abs=1e-3)
+
+
+def test_idf_skips_placeholder_height_mounting_hole_on_drilled_hole(tmp_path: Path) -> None:
+    """Mounting-hole footprints (e.g. HOLE__3.7MM_X_5.5MM) given a placeholder height
+    by PADS/IDF converters must be skipped when sitting directly on a drilled hole."""
+    emn = tmp_path / "mtg_test.emn"
+    emp = tmp_path / "mtg_test.emp"
+    emn.write_text(
+        """.HEADER
+BOARD_FILE 3.0 "PADS" 2026-12-09 1
+MTG_TEST MM
+.END_HEADER
+.BOARD_OUTLINE ECAD
+1.6
+0 0.0 0.0 0.0
+0 40.0 0.0 0.0
+0 40.0 30.0 0.0
+0 0.0 30.0 0.0
+0 0.0 0.0 0.0
+.END_BOARD_OUTLINE
+.DRILLED_HOLES
+3.7 5.0 5.0 NPTH BOARD MTG ECAD
+.END_DRILLED_HOLES
+.PLACEMENT
+"HOLE__3.7MM_X_5.5MM" MTG_PART M1
+5.0 5.0 0.0 0.0 TOP PLACED
+SOIC8 U_REAL U1
+20.0 15.0 0.0 0.0 TOP PLACED
+.END_PLACEMENT
+""",
+        encoding="utf-8",
+    )
+    emp.write_text(
+        """.HEADER
+LIBRARY_FILE 3.0 "PADS" 2026-12-09 1
+.END_HEADER
+.ELECTRICAL
+"HOLE__3.7MM_X_5.5MM" MTG_PART MM 1.5
+0 -2.75 -2.75 0.0
+0 2.75 -2.75 0.0
+0 2.75 2.75 0.0
+0 -2.75 2.75 0.0
+0 -2.75 -2.75 0.0
+.END_ELECTRICAL
+.ELECTRICAL
+SOIC8 U_REAL MM 1.75
+0 -2.5 -2.0 0.0
+0 2.5 -2.0 0.0
+0 2.5 2.0 0.0
+0 -2.5 2.0 0.0
+0 -2.5 -2.0 0.0
+.END_ELECTRICAL
+""",
+        encoding="utf-8",
+    )
+    idf = load_idf_pair(emn, emp)
+    assert idf is not None
+
+    board_min = np.array([0.0, 0.0, 0.0])
+    board_max = np.array([40.0, 30.0, 1.6])
+    added, matched, added_cnt, _ = supplement_missing_idf_parts(
+        idf, board_min, board_max, []
+    )
+    assert matched == 0
+    assert added_cnt == 1
+    assert len(added) == 1
+    assert added[0].name.startswith("U1")
+

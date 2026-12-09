@@ -4,7 +4,7 @@
 >
 > **지원 운영체제:** **Microsoft Windows (64-bit)** · **Linux (64-bit)** (GUI 및 헤드리스 CLI)
 
-내부 부품(모터 로터·스테이터, 기어, 베어링, PCB, 내부 체결부품 등)이 포함된 **기구 어셈블리 STEP 파일의 단일 Watertight Solid Body 변환(Single / Batch Mode)**과, Altium Designer에서 생성된 **복잡한 PCB STEP + IDF(`.bdf`/`.ldf`) 파일의 부품별 단일 Solid 경량화 변환(PCB Mode)**을 모두 지원하는 데스크톱/CLI 도구입니다. 기구 어셈블리에서는 **외부에서 보이지 않는 내부 부품을 자동 식별·삭제**하고, **외관 B-Rep CAD 형상을 100% 원본 그대로 보존**한 채 해석적 B-Rep 코어로 내부 빈 공간과 폐쇄 공동을 제거하여 단면(Clipping Plane) 뷰에서도 속이 꽉 찬 솔리드로 변환합니다.
+내부 부품(모터 로터·스테이터, 기어, 베어링, PCB, 내부 체결부품 등)이 포함된 **기구 어셈블리 STEP 파일의 단일 Watertight Solid Body 변환(Single / Batch Mode)**과, Altium Designer·PADS Layout·KiCad 등에서 생성된 **복잡한 PCB STEP + IDF(`.bdf`/`.ldf`/`.emn`/`.emp`/`.brd`/`.lib`) / PADS ASCII(`.asc`) 파일의 부품별 단일 Solid 경량화 변환(PCB Mode)**을 모두 지원하는 데스크톱/CLI 도구입니다. 기구 어셈블리에서는 **외부에서 보이지 않는 내부 부품을 자동 식별·삭제**하고, **외관 B-Rep CAD 형상을 100% 원본 그대로 보존**한 채 해석적 B-Rep 코어로 내부 빈 공간과 폐쇄 공동을 제거하여 단면(Clipping Plane) 뷰에서도 속이 꽉 찬 솔리드로 변환합니다.
 
 ## 핵심 기능 한눈에 보기 (변환 전 / 후)
 
@@ -73,15 +73,15 @@ Altium Designer, PADS Layout 등 ECAD에서 출력된 복잡한 PCB 어셈블리
 - **이종 CAD 커널 SolidWorks(Parasolid) 및 OpenCASCADE CAD Assistant 호환성**: 기준선 인식 `TopAbs_INTERNAL` 탄젠트 슬릿 초정밀 재시도, 직선 비매니폴드 엣지의 6평면 용접 바 치유(곡선부 구·파이프 병행), SolidWorks 단면 절단용 특이 원추 꼭짓점 평면 절단, `UnifySameDomain`의 구면/토러스/원추 경계 보호(`KeepShape`), `ShapeUpgrade_ShapeDivideClosed` 주기 곡면 분할, 래핑(자기접촉) 곡면 격자 분할(`_repair_wrapping_face_grid`), STEP `UNCERTAINTY` 클램핑(`1e-5`–`1e-3`), 3D 와이어 자기교차 스냅 및 외접 접선 첨점 용접, 1-ring 국소 패치 기반 0-면적 슬리버(`ShapeFix_FixSmallFace`) 정리·2~4엣지 초박형 곡면 크레센트 분할, 주기 곡면 정밀 `UIso` 자오선 및 정점 회피 각도 회전 평면 핀치 홀 분할, `BRepAlgoAPI_Defeaturing` 잔여 슬리버 제거, 곡률-폭 적응형 새지타 분할에 더해 최종 생성 후 교차 커널 1차 생성-감사-치유 루프(`_verify_and_repair_cross_kernel_solid`)로 OCCT 8.0 / 7.x, Parasolid 불변량, CAD Assistant 1.6 기본 메싱 프로파일(`MinSize=0.1 mm, Angle=20°`)까지 일관 검증하여 모든 커널에서 단면 캡핑이 정상 동작하는 Solid Body로 열립니다.
 - **다중 웨이브 배치 브리징 및 동일 곡면 통합**: 재메싱 전 `BRepTools.Clean_s`로 혼합 편차 캐시 메쉬를 정화하고 음의 체적/극미세(`1e-3 mm³` 미만) 파편을 제외한 뒤, 멀티스레드 `cKDTree(workers=-1)`로 찾은 핀을 `(island + pin)` 사전 검증 후 다중 웨이브 배치 불리언으로 일괄 결합하며, `ShapeUpgrade_UnifySameDomain`으로 동일 평면·동축 원통면을 통합합니다.
 
-### 4. Altium PCB STEP + IDF 단순화 엔진 (`PCB Mode`)
-- **PCB 기판 정리**: PCB 기판 솔리드를 자동 판별해 외곽선과 주요 마운팅 홀(`≥ pcb_min_board_hole_mm`, 기본 `0.8 mm`)은 그대로 유지하고, 기준 미만의 미세 비아 홀(`BRepAlgoAPI_Defeaturing`) 및 동일 평면을 정리합니다.
+### 4. ECAD PCB STEP + IDF / PADS ASCII 단순화 엔진 (`PCB Mode`)
+- **PCB 기판 정리 및 비부품 아트워크 레이어 자동 필터링**: 단일 또는 적층 다중 PCB 기판 솔리드를 자동 판별해 외곽선·내부 컷아웃·주요 마운팅 홀(`≥ pcb_min_board_hole_mm`, 기본 `0.8 mm`)을 보존하고, 기준 미만의 미세 비아 홀(`BRepAlgoAPI_Defeaturing`)을 정리합니다. 또한 PADS/KiCad 출력 STEP에 포함되는 보드 전역 동박·패드·비아·실크스크린 레이어 그룹(`_copper`, `_pad`, `_via`, `_silk`, `_trace` 및 기판 두께 구간 내 희소 무명 레이어)을 자동 제외하여 거대 모노리스 오염이나 IDF 매칭 왜곡을 원천 방지합니다.
 - **부품별 1-Solid 경량화**:
-  - **IC 칩·커넥터**: 외곽 리드·핀 배열을 측면 뱅크별 단순 직육면체로 묶어 본체·냉각판(방열 탭)과 미세 중첩 후 `BRepAlgoAPI_Fuse` + `ShapeUpgrade_UnifySameDomain`으로 1개의 Watertight Solid로 통합합니다.
+  - **IC 칩 및 다중/스텝형 단일 바디 커넥터**: 외곽 리드·핀 배열을 측면 뱅크별 단순 직육면체로 묶어 본체·냉각판(방열 탭)과 미세 중첩 후 `BRepAlgoAPI_Fuse` + `ShapeUpgrade_UnifySameDomain`(OBB 대비 `1.15×` 초과 부피 팽창 가드 포함)으로 1개의 Watertight Solid로 통합하며, 충진률이 낮은 복잡한 단일 바디 THT/슈라우드 커넥터(`XT60`, 핀헤더 등)는 Z축 2~4단 계단식 솔리드로 분할·결합해 외곽 실루엣을 보존합니다.
   - **원통형 부품**: 전해콘덴서·원통 캔·원형 인덕터 등을 원통면 면적비·부피비로 판별해 정확한 `BRepPrimAPI_MakeCylinder` 실린더로 단순화합니다(SMD 전해콘덴서의 넓은 사각 베이스는 실린더와 1-Solid 병합).
-  - **각인 글자 제거 및 임의 각도 OBB**: 상단 미세 각인/양각 글자 Solid를 제거하고, 전체 정점 기반 2D Convex Hull Rotating Calipers OBB를 계산해 45°·115° 등으로 회전 실장된 커넥터/부품도 원래 위치와 각도에 정확히 밀착시킵니다.
+  - **각인 글자 제거 및 수직 벽면 안정화 임의 각도 OBB**: 상단 미세 각인/양각 글자 Solid를 제거하고, 지배적 수직 평면 하우징 벽면 각도로 안정화된 전체 정점 기반 2D Convex Hull Rotating Calipers OBB를 계산해 25°·45°·115° 등으로 회전 실장된 커넥터/부품도 원래 위치와 각도에 정확히 밀착시킵니다.
   - **소형 부품 제외 필터**: `pcb_exclude_small_part_mm > 0` 설정 시 기판 외 소형 부품을 자동 제외합니다.
 - **색상 유지·최소 명도 자동 보정 및 2단계 XCAF 명칭**: 본체 면적 가중 대표 RGB 색상을 추출하고 지나치게 어두운 부품은 `pcb_min_color_brightness`(기본 `0.12`) 이상으로 색조를 유지한 채 밝게 보정합니다. Altium의 2단계 계층(`RefDes → 최하단 부품명칭`)과 동일 규격 부품 프로토타입 인스턴싱을 유지해 경량화 효과를 극대화합니다(`AP214` / `AP242`).
-- **IDF (`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) 및 PADS ASCII (`.asc`) 지원**: IDF 2.0/3.0(`MM`/`THOU`, `TOP`/`BOTTOM`, 회전된 `.emp` 외곽선 2D OBB 복원)과 PADS PowerPCB/Layout ASCII `.asc`(`BASIC`/`METRIC`/`MILS`/`INCHES` 단위, 해석적 원호 기판 외곽선·컷아웃, 패드스택 드릴 홀, 스택업 두께, `*PARTDECAL*` 풋프린트, PADS 하면 미러링 변환)을 파싱해 중앙값 잔차 보정으로 STEP 기판 좌표계와 정밀 정합하거나 단독 3D PCB STEP을 생성합니다.
+- **IDF (`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) 및 PADS ASCII (`.asc`) 지원**: IDF 2.0/3.0(`MM`/`THOU`, `TOP`/`BOTTOM`, 회전된 `.emp` 외곽선 2D OBB 복원, `.DRILLED_HOLES` 위치와 겹치는 임의 높이 마운팅 홀 풋프린트 자동 제외)과 PADS PowerPCB/Layout ASCII `.asc`(`BASIC`/`METRIC`/`MILS`/`INCHES` 단위, 해석적 원호 기판 외곽선·컷아웃, 패드스택 드릴 홀, 스택업 두께, `*PARTDECAL*` 풋프린트, PADS 하면 미러링 변환)을 파싱해 중앙값 잔차 보정으로 STEP 기판 좌표계와 정밀 정합하거나 단독 3D PCB STEP을 생성합니다.
 
 ### 5. 프리징 없는 Slate + Indigo GUI (`tkinter` / `ttk`) 및 멀티코어 배치 풀
 - **고밀도 Slate + Indigo 통일 테마**: DPI 인식 `Segoe UI` 폰트, 밝은 Slate-50/100 배경, Indigo 파란색 주요 실행 버튼, Rose 빨간색 중지·취소 버튼, 폰트 크기에 맞춰 자동 최적화되는 창 크기(기본 `1020×680`)로 위젯 잘림 없는 화면을 제공합니다.
@@ -183,9 +183,9 @@ GUI 상단의 탭으로 언제든 세 가지 모드를 전환할 수 있습니�
 - 생성된 결과는 **각 원본 파일과 같은 폴더**에 `<파일명>_simplified.step`으로 저장됩니다.
 - **[Stop]** (`Esc`)은 실행 중인 파일들을 취소하고 남은 파일을 건너뛰며, **[Force Stop]**은 C++ 연산이 멈추지 않을 때 활성 백그라운드 CAD 워커를 즉시 종료 후 재시작합니다.
 
-**PCB Mode** — Altium Designer PCB STEP + IDF 다중 파일 병렬 경량화 대기열:
+**PCB Mode** — Altium Designer·PADS Layout·KiCad 등 ECAD PCB STEP + IDF / PADS ASCII 다중 파일 병렬 경량화 대기열:
 
-- **[Add STEP Files...]** (`Ctrl+O`)로 여러 PCB `.step` / `.stp` 파일을 추가하면 같은 폴더의 동명 `.bdf` / `.ldf`(및 보조 `.brd`/`.pro`, `.emn`/`.emp`) IDF 파일이 자동 연결됩니다. **[Add IDF...]** 버튼으로 STEP 파일 없이 IDF 단독 모델을 추가하거나 STEP 행에 IDF를 연결할 수 있으며, 행 우클릭 메뉴로 수동 변경·해제도 가능합니다.
+- **[Add STEP Files...]** (`Ctrl+O`)로 여러 PCB `.step` / `.stp` 파일을 추가하면 같은 폴더의 동명 IDF(`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) 또는 PADS ASCII(`.asc`) 파일이 자동 연결됩니다(`_3D` 접미사 STEP 포함). **[Add IDF...]** 버튼으로 STEP 파일 없이 IDF/ASC 단독 모델을 추가하거나 STEP 행에 수동 연결할 수 있으며, 행 우클릭 메뉴로 변경·해제도 가능합니다.
 - 우측 상단 **[Parameters]** 토글 버튼으로 **PCB Parameters** 패널을 열고 `Delete Board Holes < (mm)`, `Exclude Parts ≤ (mm)`, `Min Color Brightness`, `Keep Simple ≤ (faces)`를 설정·저장하거나 **[Reset Parameters]**로 권장 기본값을 복원할 수 있습니다.
 - **[RUN]** (`F5`) 실행 시 병렬 처리 후 각 원본과 같은 폴더에 `<파일명>_pcb_simplified.step`으로 저장되며, 완료된 행을 더블클릭하면 외부 3D 뷰어로 열립니다.
 - 작업 중 다른 탭을 보고 있어도 탭 라벨에 실시간 진행률(`● Batch Mode (2/5)`, `● PCB Mode (1/2)`)이 표시됩니다.

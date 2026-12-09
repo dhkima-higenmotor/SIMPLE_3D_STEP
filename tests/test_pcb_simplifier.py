@@ -704,3 +704,193 @@ def test_pcb_deeply_nested_free_models_stacked_boards_preserved(tmp_path: Path) 
     assert "GateDriver_PCB_U1_DriverIC" in names
     assert "Power_PCB_Q1_MOSFET" in names
     assert any("BRK_Heatsink" in n and "Free-Models" not in n for n in names)
+
+
+def test_pcb_filters_board_artwork_layers_and_steps_single_body_connectors(tmp_path: Path) -> None:
+    """Verify PADS/KiCad STEP compatibility fixes:
+    1. Board-spanning scattered artwork groups (_pad, _copper, _via, and unnamed scattered layers)
+       are filtered out instead of becoming giant solid slabs swallowing the PCB.
+    2. Filtering _pad restores accurate IDF missing-part supplementation on TOP side.
+    3. Complex single-body stepped THT connectors (wide housing + narrower solder tails)
+       simplify into clean watertight multi-tier connector_fused solids.
+    """
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+    from OCP.Interface import Interface_Static
+    from OCP.Quantity import Quantity_Color, Quantity_TOC_RGB
+    from OCP.STEPCAFControl import STEPCAFControl_Writer
+    from OCP.STEPControl import STEPControl_AsIs
+    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TDocStd import TDocStd_Document
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.XCAFApp import XCAFApp_Application
+    from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_DocumentTool
+
+    from simple_3d_step.core.idf_parser import load_idf_pair
+    from simple_3d_step.core.pcb_simplifier import _shape_volume
+
+    def _box(x0: float, y0: float, z0: float, w: float, d: float, h: float):
+        return BRepPrimAPI_MakeBox(gp_Pnt(x0, y0, z0), w, d, h).Shape()
+
+    def _cyl(cx: float, cy: float, z0: float, r: float, h: float):
+        return BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(cx, cy, z0), gp_Dir(0.0, 0.0, 1.0)), r, h).Shape()
+
+    app = XCAFApp_Application.GetApplication_s()
+    doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
+    app.InitDocument(doc)
+    st = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    ct = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
+    root = st.NewShape()
+    TDataStd_Name.Set_s(root, TCollection_ExtendedString("PadsBoardAsm"))
+    ident = TopLoc_Location()
+
+    def _add_group(group_name: str, shapes: list, rgb: tuple[float, float, float]) -> None:
+        grp = st.NewShape()
+        TDataStd_Name.Set_s(grp, TCollection_ExtendedString(group_name))
+        qc = Quantity_Color(*rgb, Quantity_TOC_RGB)
+        for k, sh in enumerate(shapes):
+            pl = st.AddShape(sh, False)
+            TDataStd_Name.Set_s(pl, TCollection_ExtendedString(f"{group_name}_{k}"))
+            ct.SetColor(pl, qc, XCAFDoc_ColorGen)
+            ct.SetColor(pl, qc, XCAFDoc_ColorSurf)
+            occ = st.AddComponent(grp, pl, ident)
+            TDataStd_Name.Set_s(occ, TCollection_ExtendedString(f"{group_name}_{k}"))
+        top_occ = st.AddComponent(root, grp, ident)
+        TDataStd_Name.Set_s(top_occ, TCollection_ExtendedString(group_name))
+
+    def _add_compound(group_name: str, shapes: list, rgb: tuple[float, float, float]) -> None:
+        from OCP.BRep import BRep_Builder
+        from OCP.TopoDS import TopoDS_Compound
+
+        comp_sh = TopoDS_Compound()
+        builder = BRep_Builder()
+        builder.MakeCompound(comp_sh)
+        for sh in shapes:
+            builder.Add(comp_sh, sh)
+        pl = st.AddShape(comp_sh, False)
+        TDataStd_Name.Set_s(pl, TCollection_ExtendedString(group_name))
+        qc = Quantity_Color(*rgb, Quantity_TOC_RGB)
+        ct.SetColor(pl, qc, XCAFDoc_ColorGen)
+        ct.SetColor(pl, qc, XCAFDoc_ColorSurf)
+        top_occ = st.AddComponent(root, pl, ident)
+        TDataStd_Name.Set_s(top_occ, TCollection_ExtendedString(group_name))
+
+    # 1. PCB Board: 80 x 60 x 1.6 mm (z in [0.0, 1.6])
+    _add_group("ARES_Substrate_PCB", [_box(0, 0, 0.0, 80.0, 60.0, 1.6)], (0.0, 0.35, 0.10))
+
+    # 2. Scattered _pad artwork layer (30 tiny pads across entire board surface, z in [1.60, 1.64])
+    pad_shapes = []
+    for ix in range(6):
+        for iy in range(5):
+            pad_shapes.append(_box(5.0 + ix * 13.0, 5.0 + iy * 12.0, 1.60, 1.0, 0.8, 0.04))
+    _add_compound("ARES_Substrate_pad", pad_shapes, (0.5, 0.5, 0.5))
+
+    # 3. Scattered _via artwork layer (20 tiny via barrels inside board thickness)
+    via_shapes = [_cyl(8.0 + k * 3.2, 8.0 + (k % 4) * 14.0, -0.02, 0.25, 1.64) for k in range(20)]
+    _add_compound("ARES_Substrate_via", via_shapes, (0.7, 0.6, 0.0))
+
+    # 4. Unnamed localized scattered layer (25 tiny copper islands across board, fill < 0.02)
+    unnamed_shapes = [
+        _box(4.0 + (k % 5) * 16.0, 4.0 + (k // 5) * 12.0, -0.03, 1.2, 0.6, 0.03)
+        for k in range(25)
+    ]
+    _add_compound("CustomLayer_99", unnamed_shapes, (0.7, 0.6, 0.0))
+
+    # 5. Real mounted IC (U1) on TOP
+    _add_group("U1_SOIC", [_box(20.0, 20.0, 1.6, 6.0, 5.0, 1.5)], (0.15, 0.15, 0.15))
+
+    # 6. Complex single-body stepped THT connector (wide housing + narrower pins poking above & below)
+    #    Give it > 55 faces via pin posts so it bypasses preserve_simple and hits stepped connector builder
+    conn = _box(50.0, 20.0, 1.6, 12.0, 14.0, 3.6)  # housing z=[1.6, 5.2]
+    for px in range(4):
+        for py in range(2):
+            pin = _cyl(52.5 + px * 2.3, 24.0 + py * 6.0, -1.5, 0.35, 10.5)  # pins z=[-1.5, 9.0]
+            conn = BRepAlgoAPI_Fuse(conn, pin).Shape()
+    for rx in range(6):
+        conn = BRepAlgoAPI_Fuse(conn, _box(50.5 + rx * 1.9, 21.0, 5.0, 0.5, 12.0, 0.4)).Shape()
+    conn_obb_vol = 12.0 * 14.0 * (9.0 - (-1.5))
+    _add_group("J1_THT_CONN", [conn], (0.7, 0.5, 0.0))
+
+    st.UpdateAssemblies()
+    step_path = tmp_path / "pads_artwork_test.step"
+    writer = STEPCAFControl_Writer()
+    Interface_Static.SetCVal_s("write.step.schema", "AP214")
+    Interface_Static.SetCVal_s("write.step.unit", "MM")
+    writer.SetNameMode(True)
+    writer.SetColorMode(True)
+    writer.Transfer(doc, STEPControl_AsIs)
+    writer.Write(str(step_path))
+
+    # IDF containing U1 (present) + U2 (missing TOP part that must NOT be swallowed by _pad!)
+    emn_path = tmp_path / "pads_artwork_test.emn"
+    emp_path = tmp_path / "pads_artwork_test.emp"
+    emn_path.write_text(
+        """.HEADER
+BOARD_FILE 3.0 "PADS" 2026/12/09 1
+"PADS_BOARD" MM
+.END_HEADER
+.BOARD_OUTLINE MCAD
+1.6
+0 0 0 0
+0 80 0 0
+0 80 60 0
+0 0 60 0
+0 0 0 0
+.END_BOARD_OUTLINE
+.PLACEMENT
+SOIC8 SOIC8 U1
+23.0 22.5 0 0 TOP PLACED
+QFN16 QFN16 U2
+15.0 45.0 0 0 TOP PLACED
+.END_PLACEMENT
+""",
+        encoding="utf-8",
+    )
+    emp_path.write_text(
+        """.HEADER
+LIBRARY_FILE 3.0 "PADS" 2026/12/09 1
+.END_HEADER
+.ELECTRICAL
+SOIC8 SOIC8 MM 1.5
+0 -3 -2.5 0
+0 3 -2.5 0
+0 3 2.5 0
+0 -3 2.5 0
+0 -3 -2.5 0
+.END_ELECTRICAL
+.ELECTRICAL
+QFN16 QFN16 MM 1.0
+0 -2 -2 0
+0 2 -2 0
+0 2 2 0
+0 -2 2 0
+0 -2 -2 0
+.END_ELECTRICAL
+""",
+        encoding="utf-8",
+    )
+
+    asm = load_pcb_assembly(step_path)
+    idf = load_idf_pair(emn_path, emp_path)
+    res = simplify_pcb_assembly(asm, PcbSimplifyConfig(), idf_data=idf)
+
+    # All 3 board artwork layers (_pad, _via, CustomLayer_99) filtered; only U1 + J1 remain as STEP parts
+    assert res.board_count == 1
+    assert res.component_count == 2
+    assert any("Filtered 3 non-component PCB artwork" in lg for lg in res.logs)
+    part_names = {p.name for p in res.parts}
+    assert not any("pad" in n.lower() or "via" in n.lower() or "customlayer" in n.lower() for n in part_names)
+
+    # Missing TOP part U2 MUST be supplemented (not falsely matched by _pad!)
+    assert res.idf_added_count == 1
+    assert any(n.startswith("U2") for n in part_names)
+
+    # Single-body stepped THT connector J1 simplified into valid multi-tier solid tighter than 1-box OBB
+    j1 = next(p for p in res.parts if "J1_THT_CONN" in p.name)
+    assert j1.category == "connector_fused"
+    assert _count_type(j1.shape, TopAbs_SOLID) == 1
+    assert BRepCheck_Analyzer(j1.shape).IsValid()
+    assert _shape_volume(j1.shape) < 0.88 * conn_obb_vol

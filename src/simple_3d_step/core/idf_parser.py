@@ -911,18 +911,32 @@ def align_idf_to_step_board(
 
 
 _NON_PART_FOOTPRINT_RE = re.compile(
-    r"\b(HOLE|FIDUCIAL|FID|MOUNTING[_\s-]?HOLE|NPTH|PTH[_\s-]?HOLE)\b",
+    r"(?:^|[^A-Za-z0-9])(HOLE|FIDUCIAL|FID|MOUNTING[_\s-]?HOLE|NPTH|PTH[_\s-]?HOLE)(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_EXPLICIT_HOLE_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(HOLE|MOUNTING[_\s-]?HOLE|NPTH|PTH[_\s-]?HOLE)(?:$|[^A-Za-z0-9])",
     re.IGNORECASE,
 )
 
 
-def _is_zero_height_non_component(pl: IdfPlacement, fp: Optional[IdfFootprint]) -> bool:
-    """Skip zero-height mounting holes / fiducials that are not physical components."""
-    height = fp.height_mm if fp is not None else 0.0
-    if height > 0.05:
-        return False
+def _is_zero_height_non_component(
+    pl: IdfPlacement,
+    fp: Optional[IdfFootprint],
+    drilled_holes: Optional[list[IdfDrilledHole]] = None,
+) -> bool:
+    """Skip mounting holes / fiducials that are not physical components."""
     combined = f"{pl.package_name} {pl.part_number} {pl.ref_des}"
-    return _NON_PART_FOOTPRINT_RE.search(combined) is not None
+    height = fp.height_mm if fp is not None else 0.0
+    if height <= 0.05:
+        return _NON_PART_FOOTPRINT_RE.search(combined) is not None
+    # Also skip explicitly named mounting-hole footprints sitting directly on a drilled hole
+    # (some IDF converters assign a default placeholder height such as 1.5 mm to HOLE decals).
+    if drilled_holes and _EXPLICIT_HOLE_RE.search(combined) is not None:
+        for h in drilled_holes:
+            if h.diameter_mm >= 1.5 and math.hypot(h.x_mm - pl.x_mm, h.y_mm - pl.y_mm) <= 0.5:
+                return True
+    return False
 
 
 def _refdes_matches_name(ref_des: str, step_name: str) -> bool:
@@ -1174,7 +1188,7 @@ def supplement_missing_idf_parts(
                 matched_names[matched_idx] = idf_name
             continue
 
-        if _is_zero_height_non_component(pl, fp):
+        if _is_zero_height_non_component(pl, fp, idf.drilled_holes):
             continue
 
         ph = max(0.1, z_max - z_min)
@@ -1652,7 +1666,7 @@ def build_idf_components(
         if not pl.is_placed:
             continue
         fp = idf.lookup_footprint(pl.package_name, pl.part_number)
-        if _is_zero_height_non_component(pl, fp):
+        if _is_zero_height_non_component(pl, fp, idf.drilled_holes):
             continue
 
         wx, wy, w, d, rot, z_min, z_max, _h = _compute_idf_world_footprint(pl, fp, alignment)

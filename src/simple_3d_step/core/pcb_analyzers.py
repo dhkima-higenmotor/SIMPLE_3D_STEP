@@ -53,6 +53,12 @@ _HEATSINK_NAME_RE = re.compile(
     r"|(?:^|[^A-Za-z0-9])(HS|HT)\d+(?:[^A-Za-z0-9]|$)",
     re.IGNORECASE,
 )
+_BOARD_ARTWORK_NAME_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(PAD|PADS|VIA|VIAS|COPPER|TRACE|TRACES|TRACK|TRACKS|"
+    r"SILK|SILKSCREEN|SOLDER|SOLDERMASK|MASK|PASTE|PASTEMASK|POUR|PLANE|"
+    r"ARTWORK|LEGEND|ETCH|FOIL|PLATING)(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
 _ELECTRONIC_REFDES_RE = re.compile(
     r"^(U|IC|Q|J|CN|CON|P|R|C|L|D|Y|X|SW|K|T|F|FB|TP|LED|JP|BH|RT|RV|ZD|TVS|FL)\d+",
     re.IGNORECASE,
@@ -112,7 +118,63 @@ def _collect_shape_points(shape: TopoDS_Shape, max_points: int = 0) -> np.ndarra
     return np.asarray(pts, dtype=np.float64)
 
 
-def _min_area_rect_2d(points_xy: np.ndarray) -> tuple[float, float, float, float, float]:
+def _dominant_vertical_wall_angle_rad(bodies: list[PcbSubBody]) -> Optional[float]:
+    """Return the dominant vertical planar wall orientation (radians in [0, pi/2)) if well-defined."""
+    bins: dict[int, float] = {}
+    total_area = 0.0
+    for b in bodies:
+        exp = TopExp_Explorer(b.shape, TopAbs_FACE)
+        while exp.More():
+            face = to_face(exp.Current())
+            try:
+                surf = BRepAdaptor_Surface(face, False)
+                if surf.GetType() == GeomAbs_Plane:
+                    d = surf.Plane().Axis().Direction()
+                    if abs(float(d.Z())) < 0.05:
+                        props = GProp_GProps()
+                        BRepGProp.SurfaceProperties_s(face, props)
+                        area = abs(float(props.Mass()))
+                        if area > 1e-4:
+                            deg = math.degrees(math.atan2(float(d.Y()), float(d.X()))) % 90.0
+                            if deg >= 89.5:
+                                deg = 0.0
+                            key = int(round(deg * 2.0))  # 0.5-deg bins
+                            bins[key] = bins.get(key, 0.0) + area
+                            total_area += area
+            except Exception:
+                pass
+            exp.Next()
+
+    if total_area < 2.0 or not bins:
+        return None
+    best_key, best_area = max(bins.items(), key=lambda kv: kv[1])
+    # Merge adjacent +-1.0 deg bins around best_key
+    cluster_area = 0.0
+    weighted_deg = 0.0
+    for k, a in bins.items():
+        diff = abs(k - best_key)
+        diff = min(diff, 180 - diff)
+        if diff <= 2:
+            # Handle wrap-around near 0 / 90 deg cleanly
+            d_deg = k * 0.5
+            if best_key <= 2 and k >= 178:
+                d_deg -= 90.0
+            elif best_key >= 178 and k <= 2:
+                d_deg += 90.0
+            cluster_area += a
+            weighted_deg += d_deg * a
+    if cluster_area < 0.50 * total_area or cluster_area < 2.0:
+        return None
+    ang_deg = (weighted_deg / cluster_area) % 90.0
+    if ang_deg < 0.5 or ang_deg > 89.5:
+        ang_deg = 0.0
+    return math.radians(ang_deg)
+
+
+def _min_area_rect_2d(
+    points_xy: np.ndarray,
+    preferred_angle_rad: Optional[float] = None,
+) -> tuple[float, float, float, float, float]:
     """Compute exact 2D minimum-area oriented bounding box (cx, cy, w, d, angle_rad)."""
     if len(points_xy) < 3:
         xmin, ymin = float(np.min(points_xy[:, 0])), float(np.min(points_xy[:, 1]))
@@ -137,6 +199,20 @@ def _min_area_rect_2d(points_xy: np.ndarray) -> tuple[float, float, float, float
     angles = list(np.arctan2(edges[:, 1], edges[:, 0]))
     angles.append(0.0)
 
+    def _eval_angle(ang_rad: float) -> tuple[float, tuple[float, float, float, float, float]]:
+        a = float(ang_rad) % (0.5 * math.pi)
+        c, s = math.cos(a), math.sin(a)
+        u = hull_pts[:, 0] * c + hull_pts[:, 1] * s
+        v = -hull_pts[:, 0] * s + hull_pts[:, 1] * c
+        umin, umax = float(np.min(u)), float(np.max(u))
+        vmin, vmax = float(np.min(v)), float(np.max(v))
+        w = max(0.05, umax - umin)
+        d = max(0.05, vmax - vmin)
+        uc, vc = 0.5 * (umin + umax), 0.5 * (vmin + vmax)
+        cx = uc * c - vc * s
+        cy = uc * s + vc * c
+        return w * d, (cx, cy, w, d, a)
+
     best_area = float("inf")
     best_params = (0.0, 0.0, 1.0, 1.0, 0.0)
     aabb_area = float(
@@ -145,21 +221,16 @@ def _min_area_rect_2d(points_xy: np.ndarray) -> tuple[float, float, float, float
     )
 
     for ang in angles:
-        a = float(ang) % (0.5 * math.pi)
-        c, s = math.cos(a), math.sin(a)
-        u = hull_pts[:, 0] * c + hull_pts[:, 1] * s
-        v = -hull_pts[:, 0] * s + hull_pts[:, 1] * c
-        umin, umax = float(np.min(u)), float(np.max(u))
-        vmin, vmax = float(np.min(v)), float(np.max(v))
-        w = max(0.05, umax - umin)
-        d = max(0.05, vmax - vmin)
-        area = w * d
+        area, params = _eval_angle(ang)
         if area < best_area - 1e-7:
             best_area = area
-            uc, vc = 0.5 * (umin + umax), 0.5 * (vmin + vmax)
-            cx = uc * c - vc * s
-            cy = uc * s + vc * c
-            best_params = (cx, cy, w, d, a)
+            best_params = params
+
+    if preferred_angle_rad is not None:
+        pref_area, pref_params = _eval_angle(preferred_angle_rad)
+        if pref_area <= best_area * 1.06:
+            best_area = pref_area
+            best_params = pref_params
 
     if aabb_area <= best_area * 1.015:
         xmin, ymin = float(np.min(points_xy[:, 0])), float(np.min(points_xy[:, 1]))
@@ -656,6 +727,101 @@ def _detect_heatsink_indices(
                 continue
 
     return heatsink_indices
+
+
+def _detect_board_artwork_indices(
+    components: list[PcbComponentGroup],
+    board_indices: set[int],
+) -> set[int]:
+    """Identify non-component PCB artwork/layer groups (pads, vias, copper pours, traces, silkscreen).
+
+    PADS / KiCad / ECAD STEP exporters often emit all board copper pours (``*_copper``),
+    solder pads (``*_pad``), via barrels (``*_via``), or silkscreen graphics as board-spanning
+    multi-body component groups embedded within the PCB thickness band. Treating these scattered
+    layers as mounted electronic parts turns them into giant solid slabs engulfing the entire PCB.
+    """
+    artwork_indices: set[int] = set()
+    if not components or not board_indices:
+        return artwork_indices
+
+    board_geoms: list[tuple[np.ndarray, np.ndarray, int, int, int, float, float]] = []
+    for bi in board_indices:
+        bc = components[bi]
+        if not bc.bodies:
+            continue
+        bmin, bmax = bc.bbox_min, bc.bbox_max
+        bsz = bmax - bmin
+        thin_axis = int(np.argmin(bsz))
+        u_axis, v_axis = ((1, 2), (2, 0), (0, 1))[thin_axis]
+        bw = max(1.0, float(bsz[u_axis]))
+        bd = max(1.0, float(bsz[v_axis]))
+        board_geoms.append((bmin, bmax, thin_axis, u_axis, v_axis, bw, bd))
+
+    if not board_geoms:
+        return artwork_indices
+
+    for idx, comp in enumerate(components):
+        if idx in board_indices or not comp.bodies:
+            continue
+        if _is_electronic_refdes(comp):
+            continue
+
+        own_name = _component_own_name(comp)
+        has_artwork_name = (
+            _BOARD_ARTWORK_NAME_RE.search(own_name) is not None
+            or _BOARD_ARTWORK_NAME_RE.search(comp.name) is not None
+        )
+        # Do not confuse a solid heatsink / thermal pad with scattered PCB artwork
+        if _HEATSINK_NAME_RE.search(own_name) and len(comp.bodies) <= 4:
+            continue
+
+        cmin, cmax = comp.bbox_min, comp.bbox_max
+        csz = comp.bbox_size
+        bbox_vol = max(1e-6, float(csz[0] * csz[1] * csz[2]))
+        fill_ratio = comp.total_volume / bbox_vol
+        n_bodies = len(comp.bodies)
+
+        is_artwork = False
+        for bmin, bmax, thin_axis, u_axis, v_axis, bw, bd in board_geoms:
+            # Must stay within the PCB board thickness band (+ small surface copper/pad allowance)
+            if (
+                float(cmin[thin_axis]) < float(bmin[thin_axis]) - 0.65
+                or float(cmax[thin_axis]) > float(bmax[thin_axis]) + 0.65
+            ):
+                continue
+
+            ov_u = min(float(cmax[u_axis]), float(bmax[u_axis])) - max(float(cmin[u_axis]), float(bmin[u_axis]))
+            ov_v = min(float(cmax[v_axis]), float(bmax[v_axis])) - max(float(cmin[v_axis]), float(bmin[v_axis]))
+            if ov_u <= 0.12 * bw or ov_v <= 0.12 * bd:
+                continue
+
+            span_u = float(csz[u_axis])
+            span_v = float(csz[v_axis])
+            spans_board = max(span_u / bw, span_v / bd) >= 0.25
+
+            # Rule A: Explicitly named PCB copper / pad / via / silkscreen layer
+            if has_artwork_name:
+                if n_bodies >= 3 and fill_ratio < 0.20:
+                    is_artwork = True
+                    break
+                if n_bodies >= 1 and float(csz[thin_axis]) <= 0.25 and spans_board:
+                    is_artwork = True
+                    break
+
+            # Rule B: Geometry-only fallback for unnamed / localized board-spanning scattered layers
+            if (
+                n_bodies >= 20
+                and spans_board
+                and max(span_u, span_v) >= 15.0
+                and fill_ratio < 0.06
+            ):
+                is_artwork = True
+                break
+
+        if is_artwork:
+            artwork_indices.add(idx)
+
+    return artwork_indices
 
 
 def _cluster_flat_components(
