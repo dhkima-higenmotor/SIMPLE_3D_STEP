@@ -261,8 +261,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     step_files = [Path(p).resolve() for p in args.step_file]
 
-    # --pcb opens PCB Mode; multiple files (or --batch) open Batch Mode; one file opens Single Mode
-    if args.pcb:
+    from simple_3d_step.core.idf_parser import IDF_BOARD_EXTS, IDF_LIB_EXTS
+
+    has_pcb_layout = any(
+        p.suffix.lower() in IDF_BOARD_EXTS or p.suffix.lower() in IDF_LIB_EXTS
+        for p in step_files
+    )
+
+    # --pcb (or IDF/ASC input files) opens PCB Mode; multiple STEP files (or --batch) open Batch Mode; one STEP opens Single Mode
+    if args.pcb or (has_pcb_layout and not args.batch):
         start_mode = "pcb"
     elif args.batch or len(step_files) > 1:
         start_mode = "batch"

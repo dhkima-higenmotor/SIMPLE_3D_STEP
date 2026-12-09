@@ -1,4 +1,4 @@
-"""Altium / standard IDF 2.0 & 3.0 (.bdf/.ldf) parser and STEP missing-component supplementer."""
+"""Altium / standard IDF 2.0 & 3.0 (.bdf/.ldf, .brd/.pro/.lib, .emn/.emp) and PADS ASCII (.asc) parser."""
 
 from __future__ import annotations
 
@@ -36,13 +36,22 @@ from simple_3d_step.core.shape_ops import (
 from simple_3d_step.models import PcbSimplifiedPart, RGBColor
 
 
-# Extension pairs in priority order: Altium (.bdf/.ldf) first, then standard IDF pairs
-IDF_BOARD_EXTS = (".bdf", ".brd", ".emn")
-IDF_LIB_EXTS = (".ldf", ".pro", ".emp")
+# Extension pairs in priority order: Altium (.bdf/.ldf) first, standard IDF pairs, then PADS ASCII (.asc)
+PADS_ASC_EXTS = (".asc",)
+IDF_BOARD_EXTS = (".bdf", ".brd", ".emn", ".asc")
+IDF_LIB_EXTS = (".ldf", ".pro", ".lib", ".emp")
 IDF_EXT_PAIRS = (
     (".bdf", ".ldf"),
     (".brd", ".pro"),
+    (".brd", ".lib"),
     (".emn", ".emp"),
+    (".asc", ""),
+)
+
+# Common trailing suffixes appended to 3D STEP exports (e.g. "ARES-BP-060-D_Rev02_3D.step")
+_STEP_STEM_SUFFIX_RE = re.compile(
+    r"(?:[_\-\s]+(?:3d(?:[_\-\s]?model)?|step|stp|model|assy|assembly|pcb))+$",
+    re.IGNORECASE,
 )
 
 
@@ -62,6 +71,11 @@ class IdfFootprint:
     circle_cx_mm: float = 0.0
     circle_cy_mm: float = 0.0
     circle_radius_mm: float = 0.0
+    obb_cx_mm: float = 0.0
+    obb_cy_mm: float = 0.0
+    obb_width_mm: float = 0.0
+    obb_depth_mm: float = 0.0
+    obb_angle_deg: float = 0.0
 
     @property
     def width_mm(self) -> float:
@@ -169,11 +183,27 @@ class StepComponentFootprint:
 # IDF File Discovery
 # ---------------------------------------------------------------------------
 
-def find_matching_idf_files(step_path: str | Path) -> tuple[Optional[Path], Optional[Path]]:
-    """Auto-discover matching IDF board/library files in the same directory as a STEP file.
+def _match_ext_pair(by_ext: dict[str, Path]) -> tuple[Optional[Path], Optional[Path]]:
+    # Pass 1: prefer complete board+library pairs (or self-contained .asc)
+    for b_ext, l_ext in IDF_EXT_PAIRS:
+        b = by_ext.get(b_ext)
+        l = by_ext.get(l_ext) if l_ext else None
+        if b is not None and (not l_ext or l is not None):
+            return b, l
+    # Pass 2: fallback to board-only or library-only match
+    for b_ext, l_ext in IDF_EXT_PAIRS:
+        b = by_ext.get(b_ext)
+        l = by_ext.get(l_ext) if l_ext else None
+        if b is not None or l is not None:
+            return b, l
+    return None, None
 
-    Prioritizes Altium ``.bdf`` + ``.ldf`` pairs sharing the STEP file stem (case-insensitive),
-    then falls back to standard IDF pairs (``.brd``/``.pro``, ``.emn``/``.emp``).
+
+def find_matching_idf_files(step_path: str | Path) -> tuple[Optional[Path], Optional[Path]]:
+    """Auto-discover matching IDF (.bdf/.ldf, .brd/.pro/.lib, .emn/.emp) or PADS (.asc) files.
+
+    Checks exact STEP stem matches first (case-insensitive), then falls back to stripping common
+    trailing 3D export suffixes (such as ``_3D``, ``-3D``, ``_STEP``, ``_PCB``) from the STEP stem.
     """
     src = Path(step_path)
     parent = src.parent
@@ -181,21 +211,28 @@ def find_matching_idf_files(step_path: str | Path) -> tuple[Optional[Path], Opti
         return None, None
 
     stem_lower = src.stem.lower()
-    by_ext: dict[str, Path] = {}
+    stripped_stem = _STEP_STEM_SUFFIX_RE.sub("", stem_lower).strip()
+    candidate_stems = [stem_lower]
+    if stripped_stem and stripped_stem != stem_lower:
+        candidate_stems.append(stripped_stem)
+
+    by_stem: dict[str, dict[str, Path]] = {s: {} for s in candidate_stems}
     try:
         for child in parent.iterdir():
             if not child.is_file():
                 continue
-            if child.stem.lower() == stem_lower:
-                ext = child.suffix.lower()
-                if ext in IDF_BOARD_EXTS or ext in IDF_LIB_EXTS:
-                    by_ext[ext] = child.resolve()
+            c_stem = child.stem.lower()
+            bucket = by_stem.get(c_stem)
+            if bucket is None:
+                continue
+            ext = child.suffix.lower()
+            if ext in IDF_BOARD_EXTS or ext in IDF_LIB_EXTS:
+                bucket[ext] = child.resolve()
     except OSError:
         return None, None
 
-    for b_ext, l_ext in IDF_EXT_PAIRS:
-        b = by_ext.get(b_ext)
-        l = by_ext.get(l_ext)
+    for cand in candidate_stems:
+        b, l = _match_ext_pair(by_stem[cand])
         if b is not None or l is not None:
             return b, l
     return None, None
@@ -327,8 +364,100 @@ def _append_arc_samples(
 # .bdf & .ldf Parsers
 # ---------------------------------------------------------------------------
 
+def _compute_polygon_obb(
+    records: list[tuple[int, float, float, float]],
+    scale: float,
+    aabb: tuple[float, float, float, float],
+) -> Optional[tuple[float, float, float, float, float]]:
+    """Compute a tighter 2D oriented bounding box for rotated IDF footprint polygons.
+
+    Returns ``(cx, cy, width, depth, angle_deg)`` only when the rotated OBB reduces area
+    significantly over the axis-aligned bbox (e.g. 45-degree rotated .emp outlines).
+    """
+    aabb_area = max(1e-9, (aabb[2] - aabb[0]) * (aabb[3] - aabb[1]))
+    xs: list[float] = []
+    ys: list[float] = []
+    loops: dict[int, list[tuple[float, float, float]]] = {}
+    for lid, x, y, ang in records:
+        loops.setdefault(lid, []).append((x * scale, y * scale, ang))
+    for pts in loops.values():
+        for i, (x, y, ang) in enumerate(pts):
+            if abs(abs(ang) - 360.0) < 1e-3 and i > 0:
+                return None
+            xs.append(x)
+            ys.append(y)
+            if 1e-3 < abs(ang) < 359.999 and i > 0:
+                _append_arc_samples(pts[i - 1][0], pts[i - 1][1], x, y, ang, xs, ys)
+
+    if len(xs) < 3:
+        return None
+
+    arr = np.column_stack((xs, ys))
+    # Deduplicate consecutive / identical points and compute 2D convex hull via Andrew's monotone chain
+    uniq = np.unique(np.round(arr, 5), axis=0)
+    if len(uniq) < 3:
+        return None
+    pts_sorted = [tuple(row) for row in uniq]
+    pts_sorted.sort()
+
+    def _cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[float, float]] = []
+    for p in pts_sorted:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(pts_sorted):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    hull = lower[:-1] + upper[:-1]
+    if len(hull) < 3:
+        return None
+
+    hull_arr = np.asarray(hull, dtype=np.float64)
+    best_area = aabb_area
+    best_obb: Optional[tuple[float, float, float, float, float]] = None
+
+    nh = len(hull)
+    for idx in range(nh):
+        p0 = hull_arr[idx]
+        p1 = hull_arr[(idx + 1) % nh]
+        edge = p1 - p0
+        elen = float(math.hypot(edge[0], edge[1]))
+        if elen < 1e-6:
+            continue
+        ang_rad = math.atan2(edge[1], edge[0])
+        c, s = math.cos(ang_rad), math.sin(ang_rad)
+        u = hull_arr[:, 0] * c + hull_arr[:, 1] * s
+        v = -hull_arr[:, 0] * s + hull_arr[:, 1] * c
+        umin, umax = float(u.min()), float(u.max())
+        vmin, vmax = float(v.min()), float(v.max())
+        w = umax - umin
+        d = vmax - vmin
+        area = w * d
+        if area < best_area:
+            uc = 0.5 * (umin + umax)
+            vc = 0.5 * (vmin + vmax)
+            cx = uc * c - vc * s
+            cy = uc * s + vc * c
+            ang_deg = math.degrees(ang_rad) % 180.0
+            best_area = area
+            best_obb = (cx, cy, w, d, ang_deg)
+
+    if best_obb is None or best_area >= 0.85 * aabb_area:
+        return None
+    # Skip near-axis-aligned angles (standard rectangular/octagonal footprints)
+    rem = best_obb[4] % 90.0
+    if rem < 3.0 or rem > 87.0:
+        return None
+    return best_obb
+
+
 def parse_idf_ldf(ldf_path: str | Path) -> tuple[dict[tuple[str, str], IdfFootprint], dict[str, IdfFootprint]]:
-    """Parse an Altium/standard IDF library file (.ldf / .pro / .emp)."""
+    """Parse an Altium/standard IDF library file (.ldf / .pro / .lib / .emp)."""
     path = Path(ldf_path)
     text = path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
@@ -362,6 +491,11 @@ def parse_idf_ldf(ldf_path: str | Path) -> tuple[dict[tuple[str, str], IdfFootpr
                 )
                 if crad > 1e-4:
                     is_circle = True
+            obb_cx = obb_cy = obb_w = obb_d = obb_ang = 0.0
+            if not is_circle:
+                obb = _compute_polygon_obb(cur_points, scale, bbox)
+                if obb is not None:
+                    obb_cx, obb_cy, obb_w, obb_d, obb_ang = obb
             fp = IdfFootprint(
                 geometry_name=geom,
                 part_number=pn,
@@ -375,6 +509,11 @@ def parse_idf_ldf(ldf_path: str | Path) -> tuple[dict[tuple[str, str], IdfFootpr
                 circle_cx_mm=ccx,
                 circle_cy_mm=ccy,
                 circle_radius_mm=crad,
+                obb_cx_mm=obb_cx,
+                obb_cy_mm=obb_cy,
+                obb_width_mm=obb_w,
+                obb_depth_mm=obb_d,
+                obb_angle_deg=obb_ang,
             )
             by_pair[(geom.upper(), pn.upper())] = fp
             by_geom.setdefault(geom.upper(), fp)
@@ -638,12 +777,16 @@ def load_idf_pair(
     bdf_path: Optional[str | Path],
     ldf_path: Optional[str | Path] = None,
 ) -> Optional[IdfBoardData]:
-    """Load an IDF board file (.bdf) and optional library file (.ldf) together."""
+    """Load an IDF board/library pair (.bdf/.ldf, .brd/.pro/.lib, .emn/.emp) or a PADS ASCII (.asc) file."""
     if not bdf_path:
         return None
     bp = Path(bdf_path)
     if not bp.is_file():
         return None
+    if bp.suffix.lower() in PADS_ASC_EXTS:
+        from simple_3d_step.core.pads_asc_parser import parse_pads_asc
+
+        return parse_pads_asc(bp)
     data = parse_idf_bdf(bp)
     if ldf_path:
         lp = Path(ldf_path)
@@ -800,24 +943,36 @@ def _compute_idf_world_footprint(
     default_height_mm: float = 1.0,
 ) -> tuple[float, float, float, float, float, float, float, float]:
     """Return (wx_center, wy_center, local_w, local_d, total_rot_deg, z_min, z_max, height)."""
-    if fp is not None and fp.width_mm > 1e-4 and fp.depth_mm > 1e-4:
-        u0, u1 = fp.xmin_mm, fp.xmax_mm
-        v0, v1 = fp.ymin_mm, fp.ymax_mm
+    local_extra_rot = 0.0
+    if fp is not None and fp.obb_width_mm > 1e-4 and fp.obb_depth_mm > 1e-4:
+        local_cx = fp.obb_cx_mm
+        local_cy = fp.obb_cy_mm
+        local_w = max(0.2, fp.obb_width_mm)
+        local_d = max(0.2, fp.obb_depth_mm)
+        local_extra_rot = fp.obb_angle_deg
         height = fp.height_mm if fp.height_mm > 0.05 else default_height_mm
+        if placement.side == "BOTTOM":
+            local_cx = -local_cx
+            local_extra_rot = -local_extra_rot
     else:
-        half = 0.5 * default_size_mm
-        u0, u1 = -half, half
-        v0, v1 = -half, half
-        height = default_height_mm
+        if fp is not None and fp.width_mm > 1e-4 and fp.depth_mm > 1e-4:
+            u0, u1 = fp.xmin_mm, fp.xmax_mm
+            v0, v1 = fp.ymin_mm, fp.ymax_mm
+            height = fp.height_mm if fp.height_mm > 0.05 else default_height_mm
+        else:
+            half = 0.5 * default_size_mm
+            u0, u1 = -half, half
+            v0, v1 = -half, half
+            height = default_height_mm
 
-    # Per IDF 3.0 spec: BOTTOM side mirrors footprint X before rotation
-    if placement.side == "BOTTOM":
-        u0, u1 = -u1, -u0
+        # Per IDF 3.0 spec: BOTTOM side mirrors footprint X before rotation
+        if placement.side == "BOTTOM":
+            u0, u1 = -u1, -u0
 
-    local_cx = 0.5 * (u0 + u1)
-    local_cy = 0.5 * (v0 + v1)
-    local_w = max(0.2, u1 - u0)
-    local_d = max(0.2, v1 - v0)
+        local_cx = 0.5 * (u0 + u1)
+        local_cy = 0.5 * (v0 + v1)
+        local_w = max(0.2, u1 - u0)
+        local_d = max(0.2, v1 - v0)
 
     # Rotate local footprint center into IDF board space
     rad = math.radians(placement.rotation_deg)
@@ -826,7 +981,7 @@ def _compute_idf_world_footprint(
     idf_cy = placement.y_mm + (local_cx * s + local_cy * c)
 
     wx, wy = alignment.transform_xy(idf_cx, idf_cy)
-    total_rot = (placement.rotation_deg + alignment.rot_deg) % 360.0
+    total_rot = (placement.rotation_deg + local_extra_rot + alignment.rot_deg) % 360.0
 
     if placement.side == "BOTTOM":
         z_max = alignment.board_z_bottom - placement.z_offset_mm

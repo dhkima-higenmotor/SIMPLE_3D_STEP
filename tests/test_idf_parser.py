@@ -466,3 +466,332 @@ SPIKE_BOARD MM
         exp.Next()
     assert total_faces >= 9
     assert unmeshed == 0
+
+
+def test_find_matching_idf_files_strips_3d_suffix_and_supports_asc(tmp_path: Path) -> None:
+    # 1. _3D suffix on STEP auto-links .emn + .emp
+    step_d = tmp_path / "ARES-BP-060-D_Rev02_3D.step"
+    emn_d = tmp_path / "ARES-BP-060-D_Rev02.emn"
+    emp_d = tmp_path / "ARES-BP-060-D_Rev02.emp"
+    asc_d = tmp_path / "ARES-BP-060-D_Rev02.asc"
+    step_dm = tmp_path / "ARES-BP-060-D+M_Rev02_3D.step"
+    for p in (step_d, emn_d, emp_d, asc_d, step_dm):
+        p.write_text("dummy", encoding="utf-8")
+
+    b, l = find_matching_idf_files(step_d)
+    assert b == emn_d.resolve()
+    assert l == emp_d.resolve()
+
+    # Non-matching combined assembly STEP must not falsely link
+    assert find_matching_idf_files(step_dm) == (None, None)
+
+    # 2. When .emn/.emp are absent, falls back cleanly to PADS .asc
+    emn_d.unlink()
+    emp_d.unlink()
+    b_asc, l_asc = find_matching_idf_files(step_d)
+    assert b_asc == asc_d.resolve()
+    assert l_asc is None
+
+    # 3. Standard .brd + .lib fallback
+    step_l = tmp_path / "proto_STEP.stp"
+    brd_l = tmp_path / "proto.brd"
+    lib_l = tmp_path / "proto.lib"
+    for p in (step_l, brd_l, lib_l):
+        p.write_text("dummy", encoding="utf-8")
+    bl, ll = find_matching_idf_files(step_l)
+    assert bl == brd_l.resolve()
+    assert ll == lib_l.resolve()
+
+
+def test_parse_emn_emp_with_rotated_polygon_obb(tmp_path: Path) -> None:
+    """Verify .emn/.emp parsing including 2D OBB recovery for 45-degree rotated .emp outlines."""
+    from simple_3d_step.core.pcb_simplifier import simplify_pcb_from_idf
+    from simple_3d_step.models import PcbSimplifyConfig
+
+    emn = tmp_path / "diag_board.emn"
+    emp = tmp_path / "diag_board.emp"
+    emn.write_text(
+        """.HEADER
+BOARD_FILE 3.0 "PADS ASC to IDF" 2026/12/09.08:54:26 1
+"DIAG_BOARD" MM
+.END_HEADER
+.BOARD_OUTLINE MCAD
+1.60
+0 -20.0 -20.0 0
+0 20.0 -20.0 0
+0 20.0 20.0 0
+0 -20.0 20.0 0
+0 -20.0 -20.0 0
+.END_BOARD_OUTLINE
+.DRILLED_HOLES
+2.100 -15.0 15.0 PTH BOARD BOARD UNOWNED
+.END_DRILLED_HOLES
+.PLACEMENT
+"CONN45_abc123" "CONN45" "J3"
+5.0 -5.0 0 0 TOP PLACED
+.END_PLACEMENT
+""",
+        encoding="utf-8",
+    )
+    # 10x2 mm rectangle rotated 45 deg around origin -> AABB is ~8.49x8.49, OBB is 10x2 @ 45 deg
+    emp.write_text(
+        """.HEADER
+LIBRARY_FILE 3.0 "PADS ASC to IDF" 2026/12/09.08:54:26 1
+.END_HEADER
+.ELECTRICAL
+"CONN45_abc123" "CONN45" MM 5.000
+0 -2.8284 -4.2426 0
+0 4.2426 2.8284 0
+0 2.8284 4.2426 0
+0 -4.2426 -2.8284 0
+0 -2.8284 -4.2426 0
+.END_ELECTRICAL
+""",
+        encoding="utf-8",
+    )
+
+    idf = load_idf_pair(emn, emp)
+    assert idf is not None
+    assert idf.board_thickness_mm == pytest.approx(1.6)
+    assert len(idf.drilled_holes) == 1
+
+    fp = idf.lookup_footprint("CONN45_abc123", "CONN45")
+    assert fp is not None
+    assert sorted([fp.obb_width_mm, fp.obb_depth_mm]) == pytest.approx([2.0, 10.0], abs=0.05)
+    assert fp.obb_angle_deg % 90.0 == pytest.approx(45.0, abs=0.5)
+
+    res = simplify_pcb_from_idf(idf, PcbSimplifyConfig(min_board_hole_mm=0.8))
+    assert res.board_count == 1
+    assert res.idf_added_count == 1
+    j3 = next(p for p in res.parts if p.ref_des == "J3")
+    assert j3.simplified_faces == 6
+
+
+def test_parse_pads_asc_basic_units_arcs_cutouts_holes_and_bottom_mirror(tmp_path: Path) -> None:
+    """Verify full PADS PowerPCB BASIC (.asc) parsing:
+    - BASIC unit scaling (1 mm = 1,500,000 DBU)
+    - Board outline with circular arc + BRDCCO rectangular cutout + hollow KPTCIR/CIRCLE cutout
+    - Stackup board thickness + Geometry.Height attribute override
+    - Drilled holes from *PARTDECAL* pad stacks (mounting holes & THT pins)
+    - PADS BOTTOM mirror convention (MirrorX * R(ori) == R(-ori) * MirrorX)
+    - Standalone STEP build (valid & cleanly triangulated) + STEP supplementation
+    """
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+
+    from simple_3d_step.core.idf_parser import _compute_idf_world_footprint, IdfAlignment
+    from simple_3d_step.core.occt_compat import to_face
+    from simple_3d_step.core.pcb_simplifier import simplify_pcb_from_idf
+    from simple_3d_step.core.step_io import load_pcb_assembly, save_colored_assembly_to_step
+    from simple_3d_step.models import PcbSimplifyConfig
+
+    mm = 1_500_000
+    asc = tmp_path / "pads_sample.asc"
+    asc.write_text(
+        f"""!PADS-POWERPCB-V9.0-BASIC! DESIGN DATABASE ASCII FILE 1.0
+*PCB*        GENERAL PARAMETERS OF THE PCB DESIGN
+UNITS        1              2=Inches 1=Metric 0=Mils
+JOBNAME      PADS_TEST_BOARD.pcb
+
+*LINES*      LINES ITEMS
+DRW1         BOARD    0 0 2 0
+CLOSED 5 150000 0
+0 0
+{45 * mm} 0 2700 900 {40 * mm} 0 {50 * mm} {10 * mm}
+{50 * mm} {5 * mm}
+{50 * mm} {40 * mm}
+0 {40 * mm}
+BRDCCO 5 150000 0
+{5 * mm} {30 * mm}
+{11 * mm} {30 * mm}
+{11 * mm} {34 * mm}
+{5 * mm} {34 * mm}
+{5 * mm} {30 * mm}
+
+DRW2         KEEPOUT  {25 * mm} {20 * mm} 1 0
+KPTCIR 2 0 0 C
+{-5 * mm} 0
+{5 * mm} 0
+
+DRW3         LINES    {25 * mm} {20 * mm} 1 0
+CIRCLE 2 150000 26
+{-4 * mm} 0
+{4 * mm} 0
+
+*PARTDECAL*  ITEMS
+ASYM_IC          M 0 0 1 2 1 0 0
+CLOSED 5 150000 19
+{-1 * mm} {-2 * mm}
+{3 * mm} {-2 * mm}
+{3 * mm} {2 * mm}
+{-1 * mm} {2 * mm}
+{-1 * mm} {-2 * mm}
+T0 0 0 0 1
+T{2 * mm} 0 {2 * mm} 0 2
+PAD 0 1
+-2 {1 * mm} RF 0.000 {1 * mm} 0 0 0 N
+
+HDR2             I 0 0 1 2 1 0 0
+CLOSED 5 150000 26
+{-2 * mm} {-1 * mm}
+{4 * mm} {-1 * mm}
+{4 * mm} {1 * mm}
+{-2 * mm} {1 * mm}
+{-2 * mm} {-1 * mm}
+T0 0 0 0 1
+T{2540000 * 1500 // 1000} 0 {2540000 * 1500 // 1000} 0 2
+PAD 0 1
+-2 {2 * mm} R {1 * mm}
+
+MTG_HOLE         I 0 0 0 1 1 0 0
+T0 0 0 0 1
+PAD 0 1
+-2 {5 * mm} R {3 * mm}
+
+*PARTTYPE*   ITEMS
+ASYM_PT ASYM_IC UND 0 0 0 0 Y
+HDR2_PT HDR2 UND 0 0 0 0 Y
+MTG_PT MTG_HOLE UND 0 0 0 0 Y
+
+*PART*       ITEMS
+U1 ASYM_PT {10 * mm} {10 * mm} 0.000 U N 0 -1 0 -1 0
+U2 ASYM_PT {40 * mm} {10 * mm} 270.000 U M 0 -1 0 -1 0
+J1 HDR2_PT {35 * mm} {32 * mm} 0.000 G N 0 -1 0 -1 0
+H1 MTG_PT {4 * mm} {4 * mm} 0.000 U N 0 -1 0 -1 0
+
+*MISC*      MISCELLANEOUS PARAMETERS
+LAYER DATA
+{{
+LAYER 1
+{{
+LAYER_NAME Top Layer
+LAYER_THICKNESS {800000}
+COPPER_THICKNESS {50000}
+}}
+LAYER 2
+{{
+LAYER_NAME Bottom Layer
+LAYER_THICKNESS {1500000}
+COPPER_THICKNESS {50000}
+}}
+}}
+ATTRIBUTE VALUES
+{{
+PARTTYPE ASYM_PT
+{{
+Geometry.Height 2.4mm
+}}
+}}
+*END*     OF ASCII OUTPUT FILE
+""",
+        encoding="utf-8",
+    )
+
+    idf = load_idf_pair(asc)
+    assert idf is not None
+    assert idf.idf_version == "PADS-ASC (BASIC)"
+    assert idf.board_name == "PADS_TEST_BOARD"
+    assert idf.board_thickness_mm == pytest.approx(1.6, abs=1e-3)
+    # 3 loops: outer (0) + BRDCCO cutout (1) + hollow circular cutout (2)
+    assert len(idf.board_outline_loops) == 3
+    # 3 drilled holes: H1 (3.0 mm) + J1 pin 1 & pin 2 (1.0 mm each)
+    assert len(idf.drilled_holes) == 3
+    # 3 placements: U1, U2, J1 (H1 pure mounting hole excluded from placements)
+    assert {p.ref_des for p in idf.placements} == {"U1", "U2", "J1"}
+
+    # Verify Geometry.Height override on ASYM_PT
+    fp_asym = idf.lookup_footprint("ASYM_PT", "ASYM_PT")
+    assert fp_asym is not None
+    assert fp_asym.height_mm == pytest.approx(2.4)
+
+    # Verify PADS BOTTOM mirror math on U2 (pos=(40, 10), ori=270, mir=M):
+    # Decal local center is (+1, 0). R(270)*(1,0) = (0, -1). MirrorX -> (0, -1). World = (40, 9)!
+    pl_u2 = next(p for p in idf.placements if p.ref_des == "U2")
+    assert pl_u2.side == "BOTTOM"
+    al_id = IdfAlignment(board_z_bottom=0.0, board_z_top=1.6)
+    wx, wy, _w, _d, _rot, z0, z1, _h = _compute_idf_world_footprint(pl_u2, fp_asym, al_id)
+    assert wx == pytest.approx(40.0, abs=1e-3)
+    assert wy == pytest.approx(9.0, abs=1e-3)
+    assert z1 == pytest.approx(0.0, abs=1e-3)
+    assert z0 == pytest.approx(-2.4, abs=1e-3)
+
+    # Standalone ASC-only STEP build
+    res = simplify_pcb_from_idf(idf, PcbSimplifyConfig(min_board_hole_mm=0.8))
+    assert res.board_count == 1
+    assert res.idf_added_count == 3
+    board = next(p for p in res.parts if p.category == "board")
+    assert BRepCheck_Analyzer(board.shape).IsValid()
+    BRepMesh_IncrementalMesh(board.shape, 0.1, False, 0.5, True)
+    exp = TopExp_Explorer(board.shape, TopAbs_FACE)
+    unmeshed = 0
+    while exp.More():
+        loc = TopLoc_Location()
+        if BRep_Tool.Triangulation_s(to_face(exp.Current()), loc) is None:
+            unmeshed += 1
+        exp.Next()
+    assert unmeshed == 0
+
+    out_step = save_colored_assembly_to_step(res.parts, tmp_path / "pads_out.step", root_name=res.root_name)
+    reloaded = load_pcb_assembly(out_step)
+    assert len(reloaded.components) == 4  # PCB_Board + U1 + U2 + J1
+
+    # STEP + ASC supplementation with shifted board origin (+100, -50)
+    bmin = np.array([100.0, -50.0, 0.0])
+    bmax = np.array([150.0, -10.0, 1.6])
+    existing = [
+        StepComponentFootprint(
+            name="COMP_0",
+            bbox_min=np.array([109.0, -42.0, 1.6]),
+            bbox_max=np.array([113.0, -38.0, 4.0]),
+        )
+    ]
+    added, matched, added_cnt, renamed = supplement_missing_idf_parts(idf, bmin, bmax, existing)
+    assert matched == 1
+    assert added_cnt == 2
+    assert renamed[0].startswith("U1")
+
+
+def test_parse_pads_asc_metric_and_mils_units(tmp_path: Path) -> None:
+    """Verify PADS .asc parsing with METRIC and MILS header units."""
+    asc_mils = tmp_path / "mils_board.asc"
+    asc_mils.write_text(
+        """!PADS-POWERPCB-V9.4-MILS! DESIGN DATABASE ASCII FILE 1.0
+*PCB*
+UNITS 0
+*LINES*
+BRD1 BOARD 0 0 1 0
+CLOSED 5 10 0
+0 0
+2000 0
+2000 1000
+0 1000
+0 0
+*PARTDECAL*
+R0805 I 0 0 1 0 0 0 0
+CLOSED 5 5 26
+-40 -25
+40 -25
+40 25
+-40 25
+-40 -25
+*PARTTYPE*
+R0805 R0805 UND 0 0 0 0 Y
+*PART*
+R1 R0805 1000 500 90.0 U N 0 -1 0 -1 0
+*END*
+""",
+        encoding="utf-8",
+    )
+    idf = load_idf_pair(asc_mils)
+    assert idf is not None
+    assert idf.board_bbox_xy == pytest.approx((0.0, 0.0, 50.8, 25.4), abs=1e-3)
+    assert len(idf.placements) == 1
+    assert idf.placements[0].x_mm == pytest.approx(25.4, abs=1e-3)
+    assert idf.placements[0].y_mm == pytest.approx(12.7, abs=1e-3)
+    fp = idf.lookup_footprint("R0805", "R0805")
+    assert fp is not None
+    assert fp.width_mm == pytest.approx(80 * 0.0254, abs=1e-3)

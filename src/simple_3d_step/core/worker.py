@@ -312,17 +312,17 @@ def cad_worker_main(
                 else:
                     if not bdf_raw:
                         raise ValueError(
-                            "Either a STEP file or an IDF board file (.bdf/.brd/.emn) is required."
+                            "Either a STEP file or an IDF/PADS file (.bdf/.brd/.emn/.asc) is required."
                         )
                     bp = Path(bdf_raw)
                     lp = Path(ldf_raw) if ldf_raw else None
                     orig_size = (bp.stat().st_size if bp.exists() else 0) + (
                         lp.stat().st_size if (lp is not None and lp.exists()) else 0
                     )
-                    _progress(0.05, f"Reading IDF files: {bp.name}")
+                    _progress(0.05, f"Reading PCB layout file: {bp.name}")
                     idf_data = load_idf_pair(bp, lp)
                     if idf_data is None:
-                        raise FileNotFoundError(f"IDF board file not found: {bp}")
+                        raise FileNotFoundError(f"IDF/ASC board file not found: {bp}")
                     pcb_res = simplify_pcb_from_idf(
                         idf_data,
                         pcb_cfg,

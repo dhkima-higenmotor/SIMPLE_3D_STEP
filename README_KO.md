@@ -24,7 +24,7 @@
 > **왼쪽 (`원본 Altium PCB STEP`) → 오른쪽 (`단순화 PCB STEP + IDF`)**:
 > - **부품별 1-Solid 단순화**: 내부 부품 삭제 과정을 생략하고 PCB 위의 각 부품(IC 칩, 커넥터, 인덕터, 전해콘덴서, 소형 SMD 등)을 **부품당 1개의 Watertight Solid**로 단순화합니다. IC 본체·냉각판·리드 단자 군집 및 커넥터 하우징·핀 배열을 직육면체 블록으로 통합 결합하고, 전해콘덴서 등 원통형 부품은 실린더로 단순화하며, 각인/양각 글자 피처는 제거합니다. 기판은 외곽선과 주요 마운팅 홀(`≥ pcb_min_board_hole_mm`, 기본 `0.8 mm`)을 보존합니다.
 > - **본체 색상 유지·최소 명도 자동 보정 및 2단계 명칭 보존**: 각 부품의 본체 대표 RGB 색상을 유지하면서 지나치게 어두운 검은색 부품(`J1_HDR1x2` 등)은 보기 편한 명도로 자동 보정합니다. Altium의 2단계 XCAF 계층(`부품번호(RefDes) → 최하단 부품명칭`)과 동일 부품 프로토타입 인스턴싱을 유지해 파일 크기를 대폭 줄입니다(**최대 ~85–90% 경량화**).
-> - **Altium IDF (`.bdf` / `.ldf`) 누락 부품 보완**: 동일 폴더의 `.bdf`/`.ldf` 파일을 자동 연결해 STEP에서 누락된 부품만 정확한 위치·회전 각도의 직육면체로 보완하며, STEP에 이미 존재하는 부품은 절대 덮어쓰지 않습니다.
+> - **IDF (`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) 및 PADS ASCII (`.asc`) 보완·단독 생성**: 동일 폴더의 IDF 또는 PADS `.asc` 파일(`_3D` 접미사 STEP 포함)을 자동 연결해 STEP에서 누락된 부품만 정확한 위치·회전 각도의 직육면체로 보완하거나, STEP 파일 없이 IDF / PADS `.asc` 파일만으로 경량 3D PCB STEP 모델을 직접 생성합니다.
 
 ---
 
@@ -48,7 +48,7 @@
 
 ![PCB Mode 화면: 다중 Altium PCB STEP + IDF 대기열과 토글형 우측 PCB Parameters 패널](docs/screenshots/gui_pcb_mode.png)
 
-Altium Designer에서 출력된 복잡한 PCB 어셈블리 경량화에 특화된 탭입니다. `.step` / `.stp` 파일을 추가하면 동일 폴더의 `.bdf`/`.ldf`(또는 `.brd`/`.pro`, `.emn`/`.emp`) IDF 파일을 자동 연결하며, **[Add IDF...]** 버튼(STEP 파일이 없어도 항상 활성화)으로 STEP 없이 IDF 파일만으로 PCB 모델을 생성하거나 STEP 행에 수동 연결할 수 있습니다. 우측 상단 **[Parameters]** 버튼(Single Mode와 동일한 토글 방식, 기본 숨김)을 열어 **Delete Board Holes < (mm)**, **Exclude Parts ≤ (mm)**, **Min Color Brightness**, **Keep Simple ≤ (faces)** 값을 조정하고 `config.json`에 저장할 수 있으며, 왼쪽의 **[Reset Parameters]** 버튼으로 권장 기본값을 즉시 복원할 수 있습니다. **[RUN]** 실행 시 STEP 및 IDF 단독 항목을 병렬 처리해 원본 폴더에 `<파일명>_pcb_simplified.step`으로 저장하며, **완료된 행을 더블클릭**하면 외부 3D 뷰어로 즉시 열립니다.
+Altium Designer, PADS Layout 등 ECAD에서 출력된 복잡한 PCB 어셈블리 경량화에 특화된 탭입니다. `.step` / `.stp` 파일을 추가하면 동일 폴더의 IDF(`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) 또는 PADS ASCII(`.asc`) 파일을 자동 연결(`_3D` 접미사 STEP 포함)하며, **[Add IDF...]** 버튼(STEP 파일이 없어도 항상 활성화)으로 STEP 없이 IDF/ASC 파일만으로 PCB 모델을 생성하거나 STEP 행에 수동 연결할 수 있습니다. 우측 상단 **[Parameters]** 버튼(Single Mode와 동일한 토글 방식, 기본 숨김)을 열어 **Delete Board Holes < (mm)**, **Exclude Parts ≤ (mm)**, **Min Color Brightness**, **Keep Simple ≤ (faces)** 값을 조정하고 `config.json`에 저장할 수 있으며, 왼쪽의 **[Reset Parameters]** 버튼으로 권장 기본값을 즉시 복원할 수 있습니다. **[RUN]** 실행 시 STEP 및 IDF/ASC 단독 항목을 병렬 처리해 원본 폴더에 `<파일명>_pcb_simplified.step`으로 저장하며, **완료된 행을 더블클릭**하면 외부 3D 뷰어로 즉시 열립니다.
 
 ---
 
@@ -81,7 +81,7 @@ Altium Designer에서 출력된 복잡한 PCB 어셈블리 경량화에 특화�
   - **각인 글자 제거 및 임의 각도 OBB**: 상단 미세 각인/양각 글자 Solid를 제거하고, 전체 정점 기반 2D Convex Hull Rotating Calipers OBB를 계산해 45°·115° 등으로 회전 실장된 커넥터/부품도 원래 위치와 각도에 정확히 밀착시킵니다.
   - **소형 부품 제외 필터**: `pcb_exclude_small_part_mm > 0` 설정 시 기판 외 소형 부품을 자동 제외합니다.
 - **색상 유지·최소 명도 자동 보정 및 2단계 XCAF 명칭**: 본체 면적 가중 대표 RGB 색상을 추출하고 지나치게 어두운 부품은 `pcb_min_color_brightness`(기본 `0.12`) 이상으로 색조를 유지한 채 밝게 보정합니다. Altium의 2단계 계층(`RefDes → 최하단 부품명칭`)과 동일 규격 부품 프로토타입 인스턴싱을 유지해 경량화 효과를 극대화합니다(`AP214` / `AP242`).
-- **Altium IDF (`.bdf` / `.ldf`) 누락 부품 보완**: IDF 2.0/3.0(`MM`/`THOU`, `TOP`/`BOTTOM`)을 파싱해 중앙값 잔차 보정으로 STEP 기판 좌표계와 정밀 정합하고, `RefDes` 우선 대조 + 공간 겹침 검사로 STEP 기존 부품은 절대 건드리지 않으면서 누락된 부품만 회전 직육면체로 추가합니다.
+- **IDF (`.bdf`/`.ldf`, `.brd`/`.pro`/`.lib`, `.emn`/`.emp`) 및 PADS ASCII (`.asc`) 지원**: IDF 2.0/3.0(`MM`/`THOU`, `TOP`/`BOTTOM`, 회전된 `.emp` 외곽선 2D OBB 복원)과 PADS PowerPCB/Layout ASCII `.asc`(`BASIC`/`METRIC`/`MILS`/`INCHES` 단위, 해석적 원호 기판 외곽선·컷아웃, 패드스택 드릴 홀, 스택업 두께, `*PARTDECAL*` 풋프린트, PADS 하면 미러링 변환)을 파싱해 중앙값 잔차 보정으로 STEP 기판 좌표계와 정밀 정합하거나 단독 3D PCB STEP을 생성합니다.
 
 ### 5. 프리징 없는 Slate + Indigo GUI (`tkinter` / `ttk`) 및 멀티코어 배치 풀
 - **고밀도 Slate + Indigo 통일 테마**: DPI 인식 `Segoe UI` 폰트, 밝은 Slate-50/100 배경, Indigo 파란색 주요 실행 버튼, Rose 빨간색 중지·취소 버튼, 폰트 크기에 맞춰 자동 최적화되는 창 크기(기본 `1020×680`)로 위젯 잘림 없는 화면을 제공합니다.

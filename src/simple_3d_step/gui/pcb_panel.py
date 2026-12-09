@@ -36,6 +36,7 @@ from simple_3d_step.core.idf_parser import (
     IDF_BOARD_EXTS,
     IDF_EXT_PAIRS,
     IDF_LIB_EXTS,
+    PADS_ASC_EXTS,
     find_matching_idf_files,
 )
 from simple_3d_step.core.worker import CadWorkerClient
@@ -104,6 +105,11 @@ class PcbBatchItem:
         if self.bdf_path is None:
             return "—"
         b_ext = self.bdf_path.suffix.lstrip(".").lower()
+        if self.bdf_path.suffix.lower() in PADS_ASC_EXTS:
+            if self.is_idf_only or self.idf_source == "only":
+                return "ASC Only"
+            prefix = "Manual" if self.idf_source == "manual" else "Auto"
+            return f"{prefix} ({b_ext})"
         if self.ldf_path is not None:
             l_ext = self.ldf_path.suffix.lstrip(".").lower()
             pair = f"{b_ext}+{l_ext}"
@@ -174,10 +180,10 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
 
         self._log_panel.set_progress(
             0.0,
-            "Ready — add Altium PCB STEP or IDF (.bdf/.ldf) files and press RUN.",
+            "Ready — add PCB STEP, IDF (.bdf/.ldf, .emn/.emp), or PADS (.asc) files and press RUN.",
         )
         self._log_panel.append_log(
-            "PCB mode: per-component 1-solid simplification with color preservation, IDF supplementation, and standalone IDF-only STEP generation."
+            "PCB mode: per-component 1-solid simplification with color preservation, IDF/PADS-ASC supplementation, and standalone IDF/ASC-only STEP generation."
         )
 
     # ------------------------------------------------------------------
@@ -192,7 +198,7 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
         title_row.pack(fill=tk.X, padx=8, pady=(5, 0))
         tk.Label(
             title_row,
-            text="PCB STEP Simplifier (Altium STEP + IDF)",
+            text="PCB STEP Simplifier (STEP + IDF / PADS ASC)",
             background=COLORS["surface"],
             foreground=COLORS["accent"],
             font=FONTS["heading"],
@@ -228,8 +234,8 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
         tk.Label(
             header,
             text=(
-                "Add PCB .step / .stp files or IDF (.bdf/.ldf) files and press [RUN] — generates <name>_pcb_simplified.step.\n"
-                "Sibling .bdf/.ldf IDF files auto-link to STEP files, or use [Add IDF...] for IDF-only models or manual linking. Double-click a completed row to view."
+                "Add PCB .step / .stp, IDF (.bdf/.ldf, .emn/.emp), or PADS (.asc) files and press [RUN] — generates <name>_pcb_simplified.step.\n"
+                "Sibling IDF/ASC files auto-link to STEP files, or use [Add IDF...] for IDF/ASC-only models or manual linking. Double-click a completed row to view."
             ),
             background=COLORS["surface"],
             foreground=COLORS["text_secondary"],
@@ -336,7 +342,7 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
         self._main_pane.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=8, pady=(5, 3))
 
         self._files_box = ttk.LabelFrame(
-            self._main_pane, text="Queued PCB STEP / IDF Files", padding=(6, 4)
+            self._main_pane, text="Queued PCB STEP / IDF / ASC Files", padding=(6, 4)
         )
         self._params_panel = self._build_params_panel(self._main_pane)
 
@@ -345,9 +351,9 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
 
         columns = ("name", "idf", "folder", "status", "output")
         headings = {
-            "name": ("STEP / IDF File", 160, False),
-            "idf": ("IDF (.bdf/.ldf)", 125, False),
-            "folder": ("Source Folder", 230, True),
+            "name": ("STEP / IDF / ASC File", 170, False),
+            "idf": ("IDF / PADS ASC", 130, False),
+            "folder": ("Source Folder", 220, True),
             "status": ("Status", 75, False),
             "output": ("Output File", 175, True),
         }
@@ -372,10 +378,10 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
         self._tree.bind("<Double-1>", self._on_tree_double_click)
         self._tree.bind("<Button-3>", self._on_tree_right_click)
 
-        # Context menu for convenient IDF linking / viewer actions
+        # Context menu for convenient IDF/ASC linking / viewer actions
         self._ctx_menu = tk.Menu(self, tearoff=0)
         self._ctx_menu.add_command(
-            label="Attach / Change IDF (.bdf/.ldf)...",
+            label="Attach / Change IDF / ASC...",
             command=lambda: self.attach_idf_dialog(force_attach=True),
         )
         self._ctx_menu.add_command(label="Clear IDF Attachment", command=self._clear_selected_idf)
@@ -608,7 +614,7 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
             iids = [str(i) for i in selected if 0 <= i < len(self._items)]
             if iids:
                 self._tree.selection_set(iids)
-        self._files_box.configure(text=f"Queued PCB STEP / IDF Files — {len(self._items)}")
+        self._files_box.configure(text=f"Queued PCB STEP / IDF / ASC Files — {len(self._items)}")
         self._update_summary()
 
     def _update_row(self, idx: int) -> None:
@@ -757,9 +763,12 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
 
     @staticmethod
     def _resolve_sibling_ldf(bdf_path: Path) -> Optional[Path]:
-        """Auto-discover a matching IDF library file (.ldf/.pro/.emp) next to a board file."""
+        """Auto-discover a matching IDF library file (.ldf/.pro/.lib/.emp) next to a board file."""
+        b_suffix = bdf_path.suffix.lower()
+        if b_suffix in PADS_ASC_EXTS:
+            return None
         for b_ext, l_ext in IDF_EXT_PAIRS:
-            if bdf_path.suffix.lower() == b_ext:
+            if b_suffix == b_ext and l_ext:
                 cand = bdf_path.with_suffix(l_ext)
                 if cand.is_file():
                     return cand.resolve()
@@ -773,14 +782,14 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
                             return sib.resolve()
                 except OSError:
                     pass
-                break
         return None
 
     @staticmethod
     def _resolve_sibling_bdf(ldf_path: Path) -> Optional[Path]:
         """Auto-discover a matching IDF board file (.bdf/.brd/.emn) next to a library file."""
+        l_suffix = ldf_path.suffix.lower()
         for b_ext, l_ext in IDF_EXT_PAIRS:
-            if ldf_path.suffix.lower() == l_ext:
+            if l_ext and l_suffix == l_ext:
                 cand = ldf_path.with_suffix(b_ext)
                 if cand.is_file():
                     return cand.resolve()
@@ -794,7 +803,6 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
                             return sib.resolve()
                 except OSError:
                     pass
-                break
         return None
 
     def queue_files(self, paths: Iterable[Path]) -> None:
@@ -875,9 +883,12 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
             if bkey in linked_bdfs_this_call or bkey in seen_bdfs:
                 continue
             seen_bdfs.add(bkey)
-            lp = lib_by_stem.get((os.path.normcase(str(bp.parent)), bp.stem.lower()))
-            if lp is None:
-                lp = self._resolve_sibling_ldf(bp)
+            if bp.suffix.lower() in PADS_ASC_EXTS:
+                lp = None
+            else:
+                lp = lib_by_stem.get((os.path.normcase(str(bp.parent)), bp.stem.lower()))
+                if lp is None:
+                    lp = self._resolve_sibling_ldf(bp)
             standalone_pairs.append((bp, lp))
 
         # If only library files were passed, resolve their sibling board files
@@ -958,15 +969,16 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
                 ignored += 1
                 continue
             lp: Optional[Path] = None
-            if raw_ldf is not None:
-                try:
-                    cand_lp = Path(raw_ldf).expanduser().resolve()
-                    if cand_lp.is_file():
-                        lp = cand_lp
-                except OSError:
-                    lp = None
-            if lp is None:
-                lp = self._resolve_sibling_ldf(bp)
+            if bp.suffix.lower() not in PADS_ASC_EXTS:
+                if raw_ldf is not None:
+                    try:
+                        cand_lp = Path(raw_ldf).expanduser().resolve()
+                        if cand_lp.is_file():
+                            lp = cand_lp
+                    except OSError:
+                        lp = None
+                if lp is None:
+                    lp = self._resolve_sibling_ldf(bp)
 
             known_idf_only.add(bkey)
             self._items.append(
@@ -987,10 +999,15 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
             self._refresh_tree(selected=range(start, len(self._items)))
             if added == 1:
                 it = self._items[-1]
-                lib_note = f" + {it.ldf_path.name}" if it.ldf_path else " (no library file)"
-                self._log_panel.append_log(
-                    f"Added IDF-only PCB: {it.bdf_path.name}{lib_note} — {len(self._items)} item(s) queued."
-                )
+                if it.bdf_path is not None and it.bdf_path.suffix.lower() in PADS_ASC_EXTS:
+                    self._log_panel.append_log(
+                        f"Added PADS ASC PCB: {it.bdf_path.name} — {len(self._items)} item(s) queued."
+                    )
+                else:
+                    lib_note = f" + {it.ldf_path.name}" if it.ldf_path else " (no library file)"
+                    self._log_panel.append_log(
+                        f"Added IDF-only PCB: {it.bdf_path.name}{lib_note} — {len(self._items)} item(s) queued."
+                    )
             else:
                 self._log_panel.append_log(
                     f"Added {added} IDF-only PCB job(s) — {len(self._items)} item(s) queued."
@@ -1033,10 +1050,13 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
             item.idf_source = "none"
         else:
             bp = Path(bdf_path).expanduser().resolve()
-            lp = Path(ldf_path).expanduser().resolve() if ldf_path else None
-            # Auto-find matching library file with same stem if only board file was chosen
-            if lp is None:
-                lp = self._resolve_sibling_ldf(bp)
+            if bp.suffix.lower() in PADS_ASC_EXTS:
+                lp = None
+            else:
+                lp = Path(ldf_path).expanduser().resolve() if ldf_path else None
+                # Auto-find matching library file with same stem if only board file was chosen
+                if lp is None:
+                    lp = self._resolve_sibling_ldf(bp)
             item.bdf_path = bp
             item.ldf_path = lp
             item.idf_source = "only" if item.is_idf_only else "manual"
@@ -1044,13 +1064,16 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
 
     @classmethod
     def _parse_selected_idf_pairs(cls, selected: Iterable[str | Path]) -> list[tuple[Path, Optional[Path]]]:
-        """Group user-selected IDF board (.bdf/.brd/.emn) & library (.ldf/.pro/.emp) files into pairs."""
+        """Group user-selected IDF (.bdf/.brd/.emn + .ldf/.pro/.lib/.emp) & PADS (.asc) files into pairs."""
+        asc_files: list[Path] = []
         bdfs: list[Path] = []
         ldfs: list[Path] = []
         for raw in selected:
             p = Path(raw)
             ext = p.suffix.lower()
-            if ext in IDF_BOARD_EXTS:
+            if ext in PADS_ASC_EXTS:
+                asc_files.append(p)
+            elif ext in IDF_BOARD_EXTS:
                 bdfs.append(p)
             elif ext in IDF_LIB_EXTS:
                 ldfs.append(p)
@@ -1074,6 +1097,9 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
                     if bkey not in seen:
                         seen.add(bkey)
                         pairs.append((bp, lp))
+
+        for ap in asc_files:
+            pairs.append((ap, None))
         return pairs
 
     def add_idf_dialog(self) -> None:
@@ -1095,19 +1121,26 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
 
         if attach_idx is not None and self._items[attach_idx].source_path.parent.is_dir():
             init_dir = str(self._items[attach_idx].source_path.parent)
-            dlg_title = f"Select IDF Files (.bdf / .ldf) for {self._items[attach_idx].display_name}"
+            dlg_title = f"Select IDF / PADS ASC Files for {self._items[attach_idx].display_name}"
         else:
             init_dir = resolve_last_open_dir(self._config_path, fallback=self._config.last_open_dir)
-            dlg_title = "Select IDF Files (.bdf / .ldf)"
+            dlg_title = "Select IDF (.bdf/.ldf, .emn/.emp) or PADS (.asc) Files"
 
         selected = filedialog.askopenfilenames(
             parent=self,
             title=dlg_title,
             initialdir=init_dir,
             filetypes=[
-                ("IDF Files", ("*.bdf", "*.ldf", "*.brd", "*.pro", "*.emn", "*.emp")),
-                ("IDF Board Files", ("*.bdf", "*.brd", "*.emn")),
-                ("IDF Library Files", ("*.ldf", "*.pro", "*.emp")),
+                (
+                    "IDF / PADS ASC Files",
+                    (
+                        "*.bdf", "*.ldf", "*.brd", "*.pro", "*.lib", "*.emn", "*.emp", "*.asc",
+                        "*.BDF", "*.LDF", "*.BRD", "*.PRO", "*.LIB", "*.EMN", "*.EMP", "*.ASC",
+                    ),
+                ),
+                ("IDF Board Files (.bdf/.brd/.emn)", ("*.bdf", "*.brd", "*.emn", "*.BDF", "*.BRD", "*.EMN")),
+                ("IDF Library Files (.ldf/.pro/.lib/.emp)", ("*.ldf", "*.pro", "*.lib", "*.emp", "*.LDF", "*.PRO", "*.LIB", "*.EMP")),
+                ("PADS ASCII Files (.asc)", ("*.asc", "*.ASC")),
                 ("All Files", "*.*" if os.name == "nt" else "*"),
             ],
         )
@@ -1117,8 +1150,8 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
         pairs = self._parse_selected_idf_pairs(selected)
         if not pairs:
             messagebox.showwarning(
-                "IDF Board File Required",
-                "Please select an IDF board file (.bdf, .brd, or .emn), optionally together with its .ldf library file.",
+                "IDF / PADS File Required",
+                "Please select an IDF board file (.bdf, .brd, or .emn, optionally with its .ldf/.pro/.lib/.emp library) or a PADS ASCII (.asc) file.",
                 parent=self,
             )
             return
@@ -1128,11 +1161,14 @@ class PcbPanel(MultiWorkerQueueMixin, tk.Frame):
             item = self._items[attach_idx]
             self.attach_idf_files(attach_idx, bdf, ldf)
             self._config.last_open_dir = remember_last_open_dir(bdf, self._config_path)
-            action = "Updated IDF on" if item.is_idf_only else "Attached IDF to"
-            self._log_panel.append_log(
-                f"{action} {item.display_name}: {item.bdf_path.name}"
-                + (f" + {item.ldf_path.name}" if item.ldf_path else " (no library file)")
-            )
+            action = "Updated IDF/ASC on" if item.is_idf_only else "Attached IDF/ASC to"
+            if item.bdf_path is not None and item.bdf_path.suffix.lower() in PADS_ASC_EXTS:
+                self._log_panel.append_log(f"{action} {item.display_name}: {item.bdf_path.name}")
+            else:
+                self._log_panel.append_log(
+                    f"{action} {item.display_name}: {item.bdf_path.name}"
+                    + (f" + {item.ldf_path.name}" if item.ldf_path else " (no library file)")
+                )
             return
 
         self.queue_idf_pairs(pairs)

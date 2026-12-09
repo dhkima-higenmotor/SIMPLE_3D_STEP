@@ -555,3 +555,89 @@ def test_pcb_panel_reset_parameters_button_position_and_behavior(pcb_panel: PcbP
     assert reloaded.num_views == 64
     assert reloaded.core_bridge_gap_mm == pytest.approx(4.5)
 
+
+def test_pcb_panel_emn_emp_and_pads_asc_queue_and_standalone_run(
+    pcb_panel: PcbPanel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify GUI queuing, auto-linking, pair parsing, and standalone RUN for .emn/.emp and .asc."""
+    from simple_3d_step.core.step_io import load_pcb_assembly
+
+    # 1. Auto-link _3D.step with .emn + .emp, and second _3D.step with .asc
+    step_e = tmp_path / "board_e_3D.step"
+    emn_e = tmp_path / "board_e.emn"
+    emp_e = tmp_path / "board_e.emp"
+    step_a = tmp_path / "board_a_3D.step"
+    asc_a = tmp_path / "board_a.asc"
+    for p in (step_e, emn_e, emp_e, step_a, asc_a):
+        p.write_text("dummy", encoding="utf-8")
+
+    pcb_panel.queue_files([step_e, step_a])
+    assert len(pcb_panel._items) == 2
+    assert pcb_panel._items[0].bdf_path == emn_e.resolve()
+    assert pcb_panel._items[0].ldf_path == emp_e.resolve()
+    assert pcb_panel._items[0].idf_label == "Auto (emn+emp)"
+    assert pcb_panel._items[1].bdf_path == asc_a.resolve()
+    assert pcb_panel._items[1].ldf_path is None
+    assert pcb_panel._items[1].idf_label == "Auto (asc)"
+
+    # 2. _parse_selected_idf_pairs keeps .asc independent of any selected .emp
+    pairs = PcbPanel._parse_selected_idf_pairs([emn_e, emp_e, asc_a])
+    assert pairs == [(emn_e, emp_e), (asc_a, None)]
+
+    # 3. Standalone PADS .asc job via Add IDF... runs end-to-end and generates valid STEP
+    pcb_panel._on_clear_list()
+    solo_asc = tmp_path / "solo_pads.asc"
+    solo_asc.write_text(
+        """!PADS-POWERPCB-V9.4-METRIC! DESIGN DATABASE ASCII FILE 1.0
+*PCB*
+UNITS 1
+*LINES*
+BRD1 BOARD 0 0 1 0
+CLOSED 5 0.1 0
+0 0
+30 0
+30 20
+0 20
+0 0
+*PARTDECAL*
+C1608 M 0 0 1 0 0 0 0
+CLOSED 5 0.1 26
+-1.0 -0.5
+1.0 -0.5
+1.0 0.5
+-1.0 0.5
+-1.0 -0.5
+*PARTTYPE*
+C1608 C1608 UND 0 0 0 0 Y
+*PART*
+C1 C1608 15 10 0.0 U N 0 -1 0 -1 0
+*END*
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "simple_3d_step.gui.pcb_panel.filedialog.askopenfilenames",
+        lambda **_kw: (str(solo_asc),),
+    )
+    pcb_panel.add_idf_dialog()
+    assert len(pcb_panel._items) == 1
+    item = pcb_panel._items[0]
+    assert item.is_idf_only is True
+    assert item.bdf_path == solo_asc.resolve()
+    assert item.ldf_path is None
+    assert item.idf_label == "ASC Only"
+
+    pcb_panel.run()
+    deadline = time.monotonic() + 30.0
+    while pcb_panel.running and time.monotonic() < deadline:
+        pcb_panel.update()
+        time.sleep(0.05)
+
+    assert not pcb_panel.running
+    assert item.status == ST_DONE
+    assert item.output_path is not None and item.output_path.is_file()
+    assert item.output_path.name == "solo_pads_pcb_simplified.step"
+    reloaded = load_pcb_assembly(item.output_path)
+    assert len(reloaded.components) == 2
+    assert any(c.name == "PCB_Board" for c in reloaded.components)
+

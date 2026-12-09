@@ -1265,7 +1265,7 @@ def simplify_pcb_assembly(
         if cancel_check and cancel_check():
             raise InterruptedError("Operation cancelled by user.")
         if progress_cb:
-            progress_cb(0.92, "Matching IDF (.bdf/.ldf) and supplementing missing components...")
+            progress_cb(0.92, "Matching IDF/ASC and supplementing missing components...")
 
         if board_comps:
             bmin = np.min(np.vstack([b.bbox_min for b in board_comps]), axis=0)
@@ -1456,8 +1456,8 @@ def simplify_pcb_from_idf(
     idf_box_count = len(comp_parts) - cyl_count
     simp_faces = sum(p.simplified_faces for p in output_parts)
     elapsed = time.perf_counter() - t0
-    if idf_data.ldf_path is None:
-        logs.append("Note: No IDF library file (.ldf/.pro/.emp) linked — using default component box sizes.")
+    if idf_data.ldf_path is None and not idf_data.footprints:
+        logs.append("Note: No IDF library file (.ldf/.pro/.lib/.emp) linked — using default component box sizes.")
     logs.append(
         f"Generated PCB from IDF-only: {board_count} board(s), "
         f"{len(comp_parts)} component(s) ({cyl_count} cylinder(s), {idf_box_count} box(es))"
